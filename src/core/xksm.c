@@ -77,8 +77,8 @@ xksm_status xksm_open(const char *path, xksm **out)
     if (rc == XKSM_OK)
         xksm_cache_set_byte_limit(x, cfg.cache_mb > 0 ? ((size_t)cfg.cache_mb << 20) : 0u);
     if (rc == XKSM_OK) {
-        (void)art_set_l3_budget(
-            x->art, (size_t)(cfg.l3_buffer_mb > 0 ? cfg.l3_buffer_mb : XKSM_L3_MB_DEFAULT) << 20);
+    xksm_set_l3_budget(
+        x, (size_t)(cfg.l3_buffer_mb > 0 ? cfg.l3_buffer_mb : XKSM_L3_MB_DEFAULT) << 20);
         (void)art_ngrams_set_ram(x->art, strcmp(cfg.ngram_residency, "disk") != 0);
     }
     if (rc == XKSM_OK) {
@@ -152,7 +152,10 @@ xksm_status xksm_lex_rebuild(xksm *x)
 
 size_t xksm_set_l3_budget(xksm *x, size_t bytes)
 {
-    return (x && x->art) ? art_set_l3_budget(x->art, bytes) : XKSM_L3_BYTES_DEFAULT;
+    size_t applied = (x && x->art) ? art_set_l3_budget(x->art, bytes) : XKSM_L3_BYTES_DEFAULT;
+    if (x)
+        xksm__cache_set_l3_limit(x, applied);
+    return applied;
 }
 
 size_t xksm_get_l3_budget(const xksm *x)

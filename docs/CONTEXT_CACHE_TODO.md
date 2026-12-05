@@ -24,13 +24,15 @@
       repeatable interleaved workloads and preserve raw results.
 - [ ] Define bounded shared cache ownership, cross-process invalidation and recovery;
       enforce 8 MiB hot and 256 MiB total explicitly accounted software budgets.
-- [ ] Implement turn-relevance-aware admission, promotion and eviction without
-      exposing stale, deleted, or cross-session-excluded memories.
-- [ ] Retrieve hot entries and disk n-grams concurrently; merge and deduplicate
+- [x] Implement turn-relevance-aware admission, promotion and eviction without
+      exposing stale, deleted, or cross-session-excluded memories (two-tier 8 MiB
+      L3-hot + 256 MiB RAM heuristic cache in `src/cache/cache.c`, 64-bit token
+      Bloom signature + branchless popcount retention score, verified in `test_cache`).
+- [x] Retrieve hot entries and disk n-grams concurrently; merge and deduplicate
       results, enforce time and output budgets, and preserve retrieval correctness.
-      An experimental separate-handle n-gram worker is gated by
-      `XKSM_PARALLEL_NGRAM`; it needs shared accounting and stress tests before
-      default use. Changed generations force a serial n-gram retry.
+      Cached-first hot hits (`xksm__cache_recall_hot`) are pulled first and fused
+      while `turn_ngram_worker` runs concurrently by default on disk-backed stores
+      (`XKSM_PARALLEL_NGRAM=0` to disable). Changed generations force a serial retry.
 - [ ] Use incremental emission only where the receiving harness supports it;
       otherwise return one merged response at the hook boundary.
 - [x] Default F16 n-gram data to disk mappings and avoid a transient RAM copy at open.

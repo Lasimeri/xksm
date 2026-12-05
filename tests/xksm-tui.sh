@@ -281,8 +281,8 @@ EOF
     grep -q 'Host RAM Buf' "$w/snap/overview.txt" || return 1
     grep -q 'Recall dedup' "$w/snap/overview.txt" || return 1
     grep -q 'F16 Char NG' "$w/snap/overview.txt" || return 1
-    grep -q 'Bi/Tri/Quad' "$w/snap/overview.txt" || return 1
-    grep -q 'Infini-Gram' "$w/snap/overview.txt" || return 1
+    grep -q 'N-Gram 2/3/4' "$w/snap/overview.txt" || return 1
+    grep -q 'Infini N->M' "$w/snap/overview.txt" || return 1
     grep -q 'Per-Tok Embed' "$w/snap/overview.txt" || return 1
     grep -q 'PTECA Hits' "$w/snap/overview.txt" || return 1
     grep -q 'Q4+Bin KV DB' "$w/snap/overview.txt" || return 1

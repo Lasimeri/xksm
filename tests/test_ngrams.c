@@ -193,19 +193,26 @@ int main(int argc, char **argv)
     CHECK(memcmp(warm_bg, cold_bg, sizeof warm_bg) == 0);
     CHECK(memcmp(warm_oov, cold_oov, sizeof warm_oov) == 0);
 
-    /* 6b. Verify optional Host RAM vs On-Disk F16 residency (always F16, never Q4) & bit-parity */
+    /* 6b. Verify On-Disk F16 default vs optional Host RAM residency (always F16, never Q4) */
     {
         xksm_telemetry tm = {0};
-        CHECK(strcmp(xksm_ngram_get_residency(x), "ram") == 0);
+        CHECK(strcmp(xksm_ngram_get_residency(x), "disk") == 0);
         CHECK(xksm_telemetry_get(x, &tm) == XKSM_OK);
-        CHECK(tm.ngram_in_ram == 1u);
+        CHECK(tm.ngram_in_ram == 0u);
         CHECK(tm.ngram_precision_bits == 16u);
-        CHECK(tm.ram_ngram_bytes > 0u);
+        CHECK(tm.ram_ngram_bytes == 0u);
         CHECK(tm.ngram_embed_calls > 0u);
         CHECK(tm.ngram_word_hits > 0u);
         CHECK(tm.ngram_bigram_hits > 0u);
         CHECK(tm.ngram_oov_hits > 0u);
         CHECK(tm.ngram_queries_enhanced > 0u);
+
+        CHECK(xksm_ngram_set_residency(x, "ram") == XKSM_OK);
+        CHECK(strcmp(xksm_ngram_get_residency(x), "ram") == 0);
+        CHECK(xksm_telemetry_get(x, &tm) == XKSM_OK);
+        CHECK(tm.ngram_in_ram == 1u);
+        CHECK(tm.ram_ngram_bytes > 0u);
+        CHECK(tm.ngram_precision_bits == 16u);
 
         CHECK(xksm_ngram_set_residency(x, "disk") == XKSM_OK);
         CHECK(strcmp(xksm_ngram_get_residency(x), "disk") == 0);

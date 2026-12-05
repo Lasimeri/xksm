@@ -2214,6 +2214,13 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     ho_v.as_of_us = as_of_us;
     ho_v.budget_us = budget_us;
 
+    /* Set active turn/hook context on the 8 MiB L3-hot + 256 MiB RAM heuristic cache and
+     * pull already-cached context-matching memories first before/while disk recall runs. */
+    xksm__cache_set_context(h->x, query, strlen(query), turn);
+    xksm_id hot_ids[16];
+    double hot_scores[16];
+    size_t n_hot = xksm__cache_recall_hot(h->x, hot_ids, hot_scores, 16u, 2u);
+
     turn_ngram_job nj = {0};
     nj.path = art_path(h->x->art);
     nj.query = query;
@@ -2225,7 +2232,9 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     nj.opts.bidirectional = 1;
     int64_t start_generation = art_change_counter(h->x->art);
     pthread_t ng_thread;
-    int ng_started = getenv("XKSM_PARALLEL_NGRAM") && strcmp(cfg.ngram_residency, "disk") == 0 &&
+    const char *par_env = getenv("XKSM_PARALLEL_NGRAM");
+    int want_parallel = (!par_env || strcmp(par_env, "0") != 0);
+    int ng_started = want_parallel && strcmp(cfg.ngram_residency, "disk") == 0 &&
                      nj.path && *nj.path && strcmp(nj.path, ":memory:") != 0 &&
                      pthread_create(&ng_thread, NULL, turn_ngram_worker, &nj) == 0;
 
@@ -2285,6 +2294,29 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
             }
         }
         xksm_ngram_free(&ngr);
+    }
+
+    /* Fuse cached-first L3/RAM hot hits into r_v (deduplicated against disk recall). */
+    for (size_t hi = 0; hi < n_hot; ++hi) {
+        int merged = 0;
+        for (size_t vi = 0; vi < r_v.count; ++vi) {
+            if (r_v.hits[vi].id == hot_ids[hi]) {
+                r_v.hits[vi].score += 0.004 * hot_scores[hi];
+                merged = 1;
+                break;
+            }
+        }
+        if (!merged) {
+            xksm_hybrid_hit *nhits =
+                realloc(r_v.hits, (r_v.count + 1u) * sizeof *r_v.hits);
+            if (nhits) {
+                r_v.hits = nhits;
+                xksm_hybrid_hit *dst = &r_v.hits[r_v.count++];
+                memset(dst, 0, sizeof *dst);
+                dst->id = hot_ids[hi];
+                dst->score = 0.004 * hot_scores[hi];
+            }
+        }
     }
 
     size_t dim = xksm_semantic_dim(h->x);

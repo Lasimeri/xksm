@@ -218,6 +218,45 @@ int main(int argc, char **argv)
     CHECK(xksm_memory_get(x, shared_id, &m) == XKSM_ENOTFOUND);
     xksm_close(other);
 
+    /* Context-heuristic 8 MiB L3-hot tier, turn-aware eviction, and cached-first recall. */
+    {
+        xksm_id rel_id = 0, un_ids[8] = {0};
+        xksm_memory_in mi = {0};
+        mi.category = XKSM_CAT_EPISODIC;
+        mi.text = "nvme artichoke infinigram suffix array latency";
+        mi.text_len = strlen(mi.text);
+        CHECK(xksm_memory_add(x, &mi, &rel_id) == XKSM_OK);
+        for (int i = 0; i < 8; ++i) {
+            char buf[64];
+            int bl = snprintf(buf, sizeof buf, "unrelated boilerplate topic_%d zzz_%d", i, i);
+            mi.text = buf;
+            mi.text_len = (size_t)bl;
+            CHECK(xksm_memory_add(x, &mi, &un_ids[i]) == XKSM_OK);
+        }
+        /* Set active turn context matching rel_id */
+        const char *q = "nvme artichoke infinigram suffix";
+        xksm__cache_set_context(x, q, strlen(q), 42u);
+        /* Tight L3 limit (256 B) and tight RAM limit (1200 B) to force eviction + demotion */
+        xksm__cache_set_l3_limit(x, 256u);
+        xksm_cache_set_byte_limit(x, 1200u);
+        CHECK(xksm_memory_get(x, rel_id, &m) == XKSM_OK);
+        xksm_memory_free(&m);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(xksm_memory_get(x, un_ids[i], &m) == XKSM_OK);
+            xksm_memory_free(&m);
+        }
+        CHECK(xksm__cache_l3_bytes(x) <= 256u);
+        /* Context-matching rel_id must survive eviction and be returned by cached-first recall */
+        xksm_id hids[8];
+        double hsc[8];
+        size_t nh = xksm__cache_recall_hot(x, hids, hsc, 8u, 2u);
+        CHECK(nh >= 1u && hids[0] == rel_id);
+        /* Restore default limits */
+        xksm__cache_set_context(x, NULL, 0u, 0u);
+        xksm__cache_set_l3_limit(x, XKSM_L3_BYTES_DEFAULT);
+        xksm_cache_set_byte_limit(x, XKSM_CACHE_BYTES_DEFAULT);
+    }
+
     xksm_close(x);
     remove_db(path);
     return test_report("cache");

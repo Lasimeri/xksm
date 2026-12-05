@@ -2702,10 +2702,15 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
         (
             "Recall dedup  ",
             format!(
-                "provider cache unobserved | {} cooldown skips",
-                fmt_count(tm.pteca_kv_delta_skips)
+                "skips:{} | kv ok:{} brk:{} | ledger reuse:{} new:{} ({})",
+                fmt_count(tm.pteca_kv_delta_skips),
+                fmt_count(tm.pteca_kv_prefix_preserved),
+                fmt_count(tm.pteca_kv_prefix_breaks),
+                fmt_count(tm.pteca_kv_ledger_reused),
+                fmt_count(tm.pteca_kv_ledger_new),
+                fmt_mib(tm.pteca_kv_ledger_bytes)
             ),
-            Style::fg(GREEN),
+            Style::fg(if tm.pteca_kv_prefix_breaks == 0 { GREEN } else { YELLOW }),
         ),
         (
             "Build / Svc   ",
@@ -2803,7 +2808,7 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
             Style::fg(if ng_fill_pct < 75.0 { GREEN } else { YELLOW }),
         ),
         (
-            "Bi/Tri/Quad   ",
+            "N-Gram 2/3/4  ",
             format!(
                 "{} F16 | bi:{}/{} tri:{} quad:{} (uni:{})",
                 fmt_mib(tm.mgram_bytes),
@@ -2826,7 +2831,7 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
             Style::default(),
         ),
         (
-            "Infini-Gram   ",
+            "Infini N->M   ",
             format!(
                 "{} | {} toks / {} docs | q:{} max_k:{} | tail {}d/{}t b{}@{}us h{}",
                 fmt_mib(tm.infini_bytes),
@@ -3019,128 +3024,133 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
         scr.text(bl.x + used, y, text, bl.w.saturating_sub(used), *st);
     }
 
-    /* ---- Panel 4 (Bottom-Right): Unified Live Hook Injection Monitor & Payload Inspector ---- */
+    /* ---- Panel 4 (Bottom-Right): Unified Live Hook Monitor (top half) + Inline Inspected Turn (bottom half) ---- */
     let filt_name = a.hook_filter_harness().unwrap_or("all harnesses");
     let filt = a.filtered_hooks();
     a.hook_state.clamp(filt.len());
-    let br_style = if a.hook_payload_focus { Style::fg(CYAN) } else { BORDER };
+    let (list_box, insp_box) = br_box.split_v(br_box.h / 2);
+    let list_border = if a.hook_payload_focus { BORDER } else { Style::fg(CYAN) };
+    let insp_border = if a.hook_payload_focus { Style::fg(CYAN) } else { BORDER };
 
-    if a.hook_payload_focus {
-        let sel_ev = a.hook_state.selected().and_then(|i| filt.get(i));
-        let title = match sel_ev {
-            Some(ev) => format!(
-                "Hook Payload #{} ({} / {} -- {}m/{}c) [Left/Esc back]",
-                ev.seq, ev.harness, ev.event, ev.memories_injected, ev.chars_injected
-            ),
-            None => "Hook Payload Inspector [Left/Esc back]".into(),
-        };
-        scr.boxed(br_box, &title, br_style);
-        let ri = br_box.inner();
-        if let Some(ev) = sel_ev {
-            let ts = if is_deterministic() {
-                "####-##-## ##:##:##".into()
-            } else {
-                fmt_time(ev.timestamp_us)
-            };
-            let lat = if is_deterministic() {
-                "# ms".into()
-            } else {
-                format!("{:.2} ms", ev.latency_us as f64 / 1000.0)
-            };
-            let meta = format!(
-                "Harness: {}  Event: {}  Session: {}\nTime: {}  Lat: {}  Scan: {}\nInjected: {}m ({}c)  Per-Tok Emb: INJ {} / REC {}  KV-Delta Skips: {}\nMulti-Order F16: sub={} OOV={} | bi={} tri={} quad={} inf={} (k={})\nQuery: {}\n----------------------------------------------------------------\n{}",
-                ev.harness,
-                ev.event,
-                if ev.session.is_empty() { "-" } else { &ev.session },
-                ts,
-                lat,
-                scan_mode_label(ev.scan_mode),
-                ev.memories_injected,
-                ev.chars_injected,
-                ev.per_tok_injected,
-                ev.per_tok_recalled,
-                ev.kv_delta_skips,
-                ev.ngram_hits,
-                ev.oov_hits,
-                ev.bigram_hits,
-                ev.trigram_hits,
-                ev.quadgram_hits,
-                ev.infini_hits,
-                ev.infini_max_len,
-                if ev.query.is_empty() { "(empty)" } else { &ev.query },
-                if ev.payload.is_empty() {
-                    "(no context injected on this hook turn)"
-                } else {
-                    &ev.payload
-                }
-            );
-            let h_tot = paragraph_height(ri.w, &meta);
-            let max_scroll = h_tot.saturating_sub(usize::from(ri.h)).min(u16::MAX as usize) as u16;
-            if a.hook_payload_scroll > max_scroll {
-                a.hook_payload_scroll = max_scroll;
-            }
-            paragraph(scr, ri, &meta, usize::from(a.hook_payload_scroll), Style::default());
-        } else {
-            scr.text(ri.x, ri.y, "No hook event selected.", ri.w, Style::fg(GRAY));
-        }
-    } else {
-        scr.boxed(
-            br_box,
-            &format!(
-                "Live Hook Monitor [{filt_name}] ({}/{} | {} tot) [h filter, Enter inspect]",
-                filt.len(),
-                tm.hook_ring_cap,
-                tm.hook_inject_total
-            ),
-            br_style,
+    scr.boxed(
+        list_box,
+        &format!(
+            "Live Hook Monitor [{filt_name}] ({}/{} | {} tot) [h filter, Enter focus inspector]",
+            filt.len(),
+            tm.hook_ring_cap,
+            tm.hook_inject_total
+        ),
+        list_border,
+    );
+    let li = list_box.inner();
+    if filt.is_empty() {
+        scr.text(
+            li.x,
+            li.y,
+            "No hook injections recorded yet. Run an agent hook (agy/claude-code/omp/codex/cursor) or `xksm setup --test all`.",
+            li.w,
+            Style::fg(GRAY),
         );
-        let ri = br_box.inner();
-        if filt.is_empty() {
-            scr.text(
-                ri.x,
-                ri.y,
-                "No hook injections recorded yet. Run an agent hook (agy/claude-code/omp/codex/cursor) or `xksm setup --test all`.",
-                ri.w,
-                Style::fg(GRAY),
-            );
+    } else {
+        let items: Vec<Item> = filt
+            .iter()
+            .map(|ev| {
+                let ts = if is_deterministic() {
+                    "##:##:##".into()
+                } else {
+                    fmt_hms(ev.timestamp_us)
+                };
+                let lat = if is_deterministic() {
+                    "#ms".into()
+                } else {
+                    format!("{:.1}ms", ev.latency_us as f64 / 1000.0)
+                };
+                let hcol = match ev.harness.as_str() {
+                    "agy" => CYAN,
+                    "claude-code" => GREEN,
+                    "omp" => MAGENTA,
+                    "codex" => YELLOW,
+                    _ => GRAY,
+                };
+                vec![vec![
+                    seg(format!("#{:<4} ", ev.seq), Style::fg(DARK)),
+                    seg(format!("{ts} "), Style::fg(GRAY)),
+                    seg(format!("{:<10} ", take_chars(&ev.harness, 10)), Style::fg(hcol).bold()),
+                    seg(format!("{:<11} ", take_chars(&ev.event, 11)), Style::default()),
+                    seg(format!("{:>6} ", lat), Style::fg(YELLOW)),
+                    seg(format!("{}m/{}c ", ev.memories_injected, ev.chars_injected), Style::fg(GREEN)),
+                    seg(
+                        format!("e:{}/{} ", ev.per_tok_injected, ev.per_tok_recalled),
+                        Style::fg(MAGENTA),
+                    ),
+                    seg(one_line(&ev.query, 28), Style::default()),
+                ]]
+            })
+            .collect();
+        list(scr, li, &items, &mut a.hook_state, !a.hook_payload_focus);
+    }
+
+    let sel_ev = a.hook_state.selected().and_then(|i| filt.get(i));
+    let insp_title = match sel_ev {
+        Some(ev) => format!(
+            "Hook Payload #{} ({} / {} -- {}m/{}c) [{}]",
+            ev.seq,
+            ev.harness,
+            ev.event,
+            ev.memories_injected,
+            ev.chars_injected,
+            if a.hook_payload_focus { "Esc/Left list" } else { "Enter scroll" }
+        ),
+        None => "Hook Payload Inspector (inline under Live Hook Monitor)".into(),
+    };
+    scr.boxed(insp_box, &insp_title, insp_border);
+    let ri = insp_box.inner();
+    if let Some(ev) = sel_ev {
+        let ts = if is_deterministic() {
+            "####-##-## ##:##:##".into()
         } else {
-            let items: Vec<Item> = filt
-                .iter()
-                .map(|ev| {
-                    let ts = if is_deterministic() {
-                        "##:##:##".into()
-                    } else {
-                        fmt_hms(ev.timestamp_us)
-                    };
-                    let lat = if is_deterministic() {
-                        "#ms".into()
-                    } else {
-                        format!("{:.1}ms", ev.latency_us as f64 / 1000.0)
-                    };
-                    let hcol = match ev.harness.as_str() {
-                        "agy" => CYAN,
-                        "claude-code" => GREEN,
-                        "omp" => MAGENTA,
-                        "codex" => YELLOW,
-                        _ => GRAY,
-                    };
-                    vec![vec![
-                        seg(format!("#{:<4} ", ev.seq), Style::fg(DARK)),
-                        seg(format!("{ts} "), Style::fg(GRAY)),
-                        seg(format!("{:<10} ", take_chars(&ev.harness, 10)), Style::fg(hcol).bold()),
-                        seg(format!("{:<11} ", take_chars(&ev.event, 11)), Style::default()),
-                        seg(format!("{:>6} ", lat), Style::fg(YELLOW)),
-                        seg(format!("{}m/{}c ", ev.memories_injected, ev.chars_injected), Style::fg(GREEN)),
-                        seg(
-                            format!("e:{}/{} ", ev.per_tok_injected, ev.per_tok_recalled),
-                            Style::fg(MAGENTA),
-                        ),
-                        seg(one_line(&ev.query, 28), Style::default()),
-                    ]]
-                })
-                .collect();
-            list(scr, ri, &items, &mut a.hook_state, true);
+            fmt_time(ev.timestamp_us)
+        };
+        let lat = if is_deterministic() {
+            "# ms".into()
+        } else {
+            format!("{:.2} ms", ev.latency_us as f64 / 1000.0)
+        };
+        let meta = format!(
+            "Harness: {}  Event: {}  Session: {}\nTime: {}  Lat: {}  Scan: {}\nInjected: {}m ({}c)  Per-Tok Emb: INJ {} / REC {}  KV-Delta Skips: {}\nMulti-Order F16: sub={} OOV={} | bi={} tri={} quad={} inf={} (k={})\nQuery: {}\n----------------------------------------------------------------\n{}",
+            ev.harness,
+            ev.event,
+            if ev.session.is_empty() { "-" } else { &ev.session },
+            ts,
+            lat,
+            scan_mode_label(ev.scan_mode),
+            ev.memories_injected,
+            ev.chars_injected,
+            ev.per_tok_injected,
+            ev.per_tok_recalled,
+            ev.kv_delta_skips,
+            ev.ngram_hits,
+            ev.oov_hits,
+            ev.bigram_hits,
+            ev.trigram_hits,
+            ev.quadgram_hits,
+            ev.infini_hits,
+            ev.infini_max_len,
+            if ev.query.is_empty() { "(empty)" } else { &ev.query },
+            if ev.payload.is_empty() {
+                "(no context injected on this hook turn)"
+            } else {
+                &ev.payload
+            }
+        );
+        let h_tot = paragraph_height(ri.w, &meta);
+        let max_scroll = h_tot.saturating_sub(usize::from(ri.h)).min(u16::MAX as usize) as u16;
+        if a.hook_payload_scroll > max_scroll {
+            a.hook_payload_scroll = max_scroll;
         }
+        paragraph(scr, ri, &meta, usize::from(a.hook_payload_scroll), Style::default());
+    } else {
+        scr.text(ri.x, ri.y, "No hook turn selected yet.", ri.w, Style::fg(GRAY));
     }
 }
 

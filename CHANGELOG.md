@@ -1,10 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 - 2026-12-05
 
-### 0.7.0-dev - 2026-12-05
+**Two-Tier Context-Heuristic Cache (`8 MiB` L3-Hot + `256 MiB` RAM), Q4-All-Memory Recall with Strictly F16 Multi-Order & Infini-Gram N-Grams, Per-Token Augmentation (`xksm_stream_*`), Concurrent Disk N-Gram Retrieval, Post-Quantum ChaCha20-Poly1305 Backups, 5-Harness Dual-Pool Recall, and Inline-Inspector 9-Tab `xksm-tui`.**
 
-**Strict `8 MiB` L3 + `256 MiB` Host RAM + Unlimited Disk Tiering, Adaptive RWHT Q4 + 1-Bit Binary KV Vector Engine, Active Context-Enhancing F16 N-Grams (RAM or Disk), Cross-Process `telemetry.bin` Ring, and Real-Time 9-Tab `xksm-tui` with Live Hook Injection Monitor.**
+### Commit-by-Commit Summary Since `v0.6.0`
+- `68c6aa0` -- Native Codex CLI hooks & MCP integration; refreshed Claude Code, AGY, and `omp` hook setup.
+- `3664bfd` -- End-user hook status, live self-test (`xksm setup --test`), unwire, Codex rollout backfill & TUI Tab 7, and GitHub backup schedule config persistence.
+- `6f0ce68`, `207e181` -- Delineated verbal and code RRF ranking pools with work-conserving quotas, dual-section recall emission, guarded headers, and reserved code char budget.
+- `f1bb511` -- Hardened Artichoke XFS `fsync` durability, fixed `omp` base context attribution/revive, and stabilized `xksm-tui` recency goldens.
+- `eee697c` -- Framed hook recall as historical data, dropped thinking/boilerplate noise, throttled `omp` `tool_result`, and enabled cross-harness code pool.
+- `e6b3ad9` -- Phase 7 memory lifecycle & supersession lineage + Phase 12 cost-aware scheduler + pure C17 `ML-KEM-1024` + `ChaCha20-Poly1305` (zero AES-256).
+- `45b3c5c`, `0510ee1` -- Multi-order F16 n-grams (`mgrams.f16` bi/tri/quad), reversed-token Infini-gram suffix array (`infini.idx`), structured `xksm ngram-recall`, expanded `telemetry.bin` v3, and expanded TUI.
+- `58e05f9`, `456be78` -- Improved agent recall hooks, corrected cache telemetry, and clarified pre-tool recall display.
+- `a0f4274` -- `xksm-tui` Tab 4 Live Hook Monitor selection follows the newest hook automatically.
+- `c27208f` -- Infini-gram live tail tier: memories newer than `infini.idx` are matched immediately.
+- `c2cf7e3`, `5e0759d` -- Real-time per-token augmentation of streamed text (`xksm_stream_*`) and PTECA cache-safe roadmap.
+- `1427799` -- Per-token n-gram memory injection, unigram counts, and Infini-gram LM (`art_infini_lm_at`).
+- `d56661d` -- Per-token block quality gates (`XKSM_PTOK_MIN_K=3`, `XKSM_PTOK_MAX_OCC=8`, FNV-1a 64 body dedup); TUI Tab 4 displays gates and Infini-gram tail tier.
+- `bfb1c89` -- Cross-handle cache generation validation (`art_change_counter`), disk-default F16 n-grams, and parallel disk n-gram worker checkpoint.
+- `0.7.0` release finalization -- Two-tier `8 MiB` L3-hot + `256 MiB` RAM context-heuristic cache (`tok_sig64` 64-bit Bloom + branchless `popcount` retention, `xksm__cache_recall_hot`), default concurrent disk n-gram worker, Q4-first memory recall keeping all n-grams strictly F16, inline bottom-half Hook Payload Inspector under Tab 4 Live Hook Monitor (zero modal overlay, zero Rust compiler warnings), and reworked `README.md`.
+
+### Detailed Architecture Highlights (0.7.0)
 
 - **Strict Tiered Memory Hierarchy (`8 MiB` L3 / `256 MiB` Host RAM / Unlimited Disk)**:
   - `l3_buffer_mb = 8` (`XKSM_L3_BYTES_DEFAULT = 8 MiB`, env `XKSM_L3_MB`): hard-caps the hot L3 Q4+Q4n working set at `<= 8 MiB` (`123,361` hot slots at `68 B/slot`) using `_MM_HINT_T0` prefetch + `POSIX_MADV_WILLNEED`, while cold overflow slots beyond `8 MiB` stream via non-temporal `_MM_HINT_NTA` + `POSIX_MADV_SEQUENTIAL` so cold scans cannot evict the `8 MiB` hot set from CPU L3 cache.

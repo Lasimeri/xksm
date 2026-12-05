@@ -88,6 +88,11 @@ void xksm__cache_records_delta(xksm *x, int64_t delta);
 int xksm__cache_get(xksm *x, xksm_id id, xksm_memory *out, xksm_status *rc); /* 1 = hit */
 void xksm__cache_put(xksm *x, const xksm_memory *m, int64_t generation);
 void xksm__cache_evict(xksm *x, xksm_id id);
+void xksm__cache_set_context(xksm *x, const char *text, size_t len, uint64_t turn);
+void xksm__cache_set_l3_limit(xksm *x, size_t bytes);
+size_t xksm__cache_l3_bytes(const xksm *x);
+size_t xksm__cache_recall_hot(xksm *x, xksm_id *ids, double *scores, size_t cap,
+                              uint32_t min_bits);
 
 /* The handle's worker pools (core/xksm.c). */
 struct xksm_pool *xksm__pool(xksm *x);

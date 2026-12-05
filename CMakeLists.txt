@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xks_memory VERSION 0.6.0 LANGUAGES C)
+project(xks_memory VERSION 0.7.0 LANGUAGES C)
 
 # one version: the public header, this project, the TUI crate and the Claude Code plugin must
 # agree, or configuring fails (a release can never ship two version numbers)

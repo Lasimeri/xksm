@@ -37,7 +37,7 @@
 #define NGRAM_MAX 5u
 #define NGRAM_BASE_BUCKETS_128 262144u /* 262,144 * 128 * 2 B = 64.00 MiB F16 base */
 #define NGRAM_BASE_BUCKETS_SMALL 32768u
-#define NGRAM_MAX_BUCKETS (1u << 23)   /* grows dynamically up to 8M buckets (2 GiB F16) */
+#define NGRAM_MAX_BUCKETS (1u << 30)   /* uncapped dynamic power-of-two growth on NVMe */
 #define NGRAM_EPOCHS 6
 #define BIGRAM_BASE_CAP 32768u         /* base cap; grows dynamically with vocab size */
 

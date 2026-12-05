@@ -8,11 +8,14 @@
 #include <string.h>
 
 typedef struct entry {
-    xksm_memory m;   /* m.ns and m.text point into blob */
+    xksm_memory m;       /* m.ns and m.text point into blob */
     char *blob;
-    uint32_t bytes;  /* RAM charged to this entry (blob + entry + index slots) */
     uint64_t generation; /* store view from which this record was read */
-    uint8_t ref;     /* CLOCK reference bit */
+    uint64_t sig;        /* 64-bit token Bloom fingerprint for O(1) context overlap */
+    uint64_t last_turn;  /* last turn index that accessed or admitted this entry */
+    uint32_t bytes;      /* RAM charged to this entry (blob + entry + index slots) */
+    uint8_t ref;         /* CLOCK reference bit */
+    uint8_t tier;        /* 0 = Tier-0 L3-hot (8 MiB budget), 1 = Tier-1 RAM (256 MiB budget) */
 } entry;
 
 struct xksm_cache {
@@ -22,11 +25,69 @@ struct xksm_cache {
     int32_t *slot;   /* index table: entry number or -1; length 1 << bits */
     unsigned bits;
     int64_t records; /* rows in the store, drives cap */
-    int counted;     /* 0 until lazily initialized from SQLite on first put/stats/resize */
+    int counted;     /* 0 until lazily initialized from Artichoke on first put/stats/resize */
     uint64_t hits, misses, evictions;
-    size_t bytes, limit; /* RAM in use; optional ceiling (0 = none, the default) */
-    int64_t pct;         /* capacity as a percentage of records, 5..50, default 25 */
+    uint64_t l3_hits, l3_promotions, l3_demotions, ctx_evictions;
+    size_t bytes, limit;       /* total RAM in use; ceiling (default 256 MiB) */
+    size_t l3_bytes, l3_limit; /* Tier-0 L3-hot bytes in use; ceiling (default 8 MiB) */
+    uint64_t ctx_sig;          /* active turn/hook 64-bit token Bloom fingerprint */
+    uint64_t ctx_turn;         /* active turn counter */
+    int64_t pct;               /* capacity as a percentage of records, 5..50, default 25 */
 };
+
+/* Branchless ASCII lower-alnum LUT: [a-z0-9_] -> lowercase, else 0. */
+static const uint8_t k_sig_lut[256] = {
+    ['0'] = '0', ['1'] = '1', ['2'] = '2', ['3'] = '3', ['4'] = '4', ['5'] = '5', ['6'] = '6',
+    ['7'] = '7', ['8'] = '8', ['9'] = '9', ['_'] = '_',
+    ['a'] = 'a', ['b'] = 'b', ['c'] = 'c', ['d'] = 'd', ['e'] = 'e', ['f'] = 'f', ['g'] = 'g',
+    ['h'] = 'h', ['i'] = 'i', ['j'] = 'j', ['k'] = 'k', ['l'] = 'l', ['m'] = 'm', ['n'] = 'n',
+    ['o'] = 'o', ['p'] = 'p', ['q'] = 'q', ['r'] = 'r', ['s'] = 's', ['t'] = 't', ['u'] = 'u',
+    ['v'] = 'v', ['w'] = 'w', ['x'] = 'x', ['y'] = 'y', ['z'] = 'z',
+    ['A'] = 'a', ['B'] = 'b', ['C'] = 'c', ['D'] = 'd', ['E'] = 'e', ['F'] = 'f', ['G'] = 'g',
+    ['H'] = 'h', ['I'] = 'i', ['J'] = 'j', ['K'] = 'k', ['L'] = 'l', ['M'] = 'm', ['N'] = 'n',
+    ['O'] = 'o', ['P'] = 'p', ['Q'] = 'q', ['R'] = 'r', ['S'] = 's', ['T'] = 't', ['U'] = 'u',
+    ['V'] = 'v', ['W'] = 'w', ['X'] = 'x', ['Y'] = 'y', ['Z'] = 'z',
+};
+
+/* Compute a 64-bit token Bloom fingerprint in one branchless-LUT pass (zero allocations). */
+static uint64_t tok_sig64(const char *s, size_t n)
+{
+    if (!s || !n)
+        return 0ull;
+    uint64_t sig = 0ull;
+    uint32_t h = 2166136261u;
+    size_t tlen = 0;
+    size_t lim = n > 8192u ? 8192u : n;
+    for (size_t i = 0; i <= lim; ++i) {
+        uint8_t c = (i < lim) ? k_sig_lut[(uint8_t)s[i]] : 0u;
+        if (c) {
+            h = (h ^ c) * 16777619u;
+            ++tlen;
+        } else {
+            if (tlen >= 2u) {
+                uint32_t x = h ^ (h >> 16);
+                sig |= (1ull << (x & 63u)) | (1ull << ((x >> 6) & 63u));
+            }
+            h = 2166136261u;
+            tlen = 0;
+        }
+    }
+    return sig;
+}
+
+static inline uint32_t popcnt64(uint64_t x)
+{
+    return (uint32_t)__builtin_popcountll(x);
+}
+
+/* Branchless integer retention score relative to active turn/hook context. */
+static inline uint32_t retention_score(const struct xksm_cache *c, const entry *e)
+{
+    uint32_t ov = c->ctx_sig ? popcnt64(e->sig & c->ctx_sig) : 0u;
+    uint32_t cur = (c->ctx_turn && e->last_turn == c->ctx_turn) ? 8u : 0u;
+    uint32_t hot = (e->tier == 0u) ? 4u : 0u;
+    return (ov << 3) + ((uint32_t)e->ref << 2) + hot + cur;
+}
 
 static inline uint32_t hash_id(int64_t id, unsigned bits)
 {
@@ -91,6 +152,8 @@ static void drop(struct xksm_cache *c, uint32_t k)
 {
     slot_remove(c, find(c, c->e[k].m.id));
     c->bytes -= c->e[k].bytes;
+    if (c->e[k].tier == 0u)
+        c->l3_bytes -= c->e[k].bytes;
     free(c->e[k].blob);
     uint32_t last = --c->size;
     if (k != last) {
@@ -101,11 +164,75 @@ static void drop(struct xksm_cache *c, uint32_t k)
         c->hand = 0;
 }
 
-/* CLOCK: clear reference bits until an unreferenced entry is found, unlink and free it,
- * advance the hand past it, and return its index as a hole for in-place replacement.
- * Terminates: one full sweep clears every bit. Requires size > 0. */
+/* Demote lowest-context-relevance Tier-0 entries to Tier-1 until l3_bytes <= l3_limit. */
+static void demote_l3_if_needed(struct xksm_cache *c)
+{
+    while (c->l3_limit && c->l3_bytes > c->l3_limit) {
+        uint32_t best = UINT32_MAX;
+        uint32_t best_sc = UINT32_MAX;
+        uint32_t scan = c->size < 64u ? c->size : 64u;
+        uint32_t pos = c->hand < c->size ? c->hand : 0u;
+        for (uint32_t step = 0; step < scan; ++step) {
+            uint32_t idx = (pos + step) % c->size;
+            if (c->e[idx].tier == 0u) {
+                uint32_t sc = retention_score(c, &c->e[idx]);
+                if (sc < best_sc) {
+                    best_sc = sc;
+                    best = idx;
+                    if (sc == 0u)
+                        break;
+                }
+            }
+        }
+        if (best == UINT32_MAX) {
+            for (uint32_t idx = 0; idx < c->size; ++idx) {
+                if (c->e[idx].tier == 0u) {
+                    best = idx;
+                    break;
+                }
+            }
+        }
+        if (best == UINT32_MAX)
+            break;
+        c->e[best].tier = 1u;
+        c->l3_bytes -= c->e[best].bytes;
+        ++c->l3_demotions;
+    }
+}
+
+/* Evict one entry: when an active turn context is set (ctx_sig != 0), sample a bounded
+ * 16-entry window from hand and evict the lowest context-retention entry; otherwise run
+ * exact CLOCK (preserving deterministic scan eviction when no context is active). */
 static uint32_t victim(struct xksm_cache *c)
 {
+    if (c->ctx_sig != 0ull) {
+        uint32_t win = c->size < 16u ? c->size : 16u;
+        uint32_t best = c->hand < c->size ? c->hand : 0u;
+        uint32_t best_sc = UINT32_MAX;
+        for (uint32_t s = 0; s < win; ++s) {
+            uint32_t idx = (best + s) % c->size;
+            entry *e = &c->e[idx];
+            uint32_t sc = retention_score(c, e);
+            if (sc < best_sc) {
+                best_sc = sc;
+                best = idx;
+                if (sc == 0u)
+                    break;
+            }
+            if (e->ref)
+                e->ref = 0;
+        }
+        entry *e = &c->e[best];
+        slot_remove(c, find(c, e->m.id));
+        c->bytes -= e->bytes;
+        if (e->tier == 0u)
+            c->l3_bytes -= e->bytes;
+        free(e->blob);
+        ++c->evictions;
+        ++c->ctx_evictions;
+        c->hand = (best + 1u) % c->size;
+        return best;
+    }
     for (;;) {
         if (c->hand >= c->size)
             c->hand = 0;
@@ -118,6 +245,8 @@ static uint32_t victim(struct xksm_cache *c)
         uint32_t k = c->hand++;
         slot_remove(c, find(c, e->m.id));
         c->bytes -= e->bytes;
+        if (e->tier == 0u)
+            c->l3_bytes -= e->bytes;
         free(e->blob);
         ++c->evictions;
         return k;
@@ -183,8 +312,9 @@ xksm_status xksm__cache_init(xksm *x)
         return XKSM_ENOMEM;
     c->db = x->art;
     c->pct = XKSM_CACHE_PCT_DEFAULT;
-    c->limit = XKSM_CACHE_BYTES_DEFAULT; /* 256 MiB default host RAM buffer */
-    c->counted = 0; /* lazy: avoid full-table SELECT count(*) on every xksm_open */
+    c->limit = XKSM_CACHE_BYTES_DEFAULT;    /* 256 MiB default host RAM buffer */
+    c->l3_limit = XKSM_L3_BYTES_DEFAULT;    /* 8 MiB default Tier-0 L3-hot buffer */
+    c->counted = 0; /* lazy: avoid full-table count on every xksm_open */
     x->cache = c;
     return XKSM_OK;
 }
@@ -250,9 +380,20 @@ int xksm__cache_get(xksm *x, xksm_id id, xksm_memory *out, xksm_status *rc)
         ++c->misses;
         return 0;
     }
-    c->e[k].ref = 1;
+    entry *e = &c->e[k];
+    e->last_turn = c->ctx_turn;
+    if (e->tier == 1u && c->l3_limit && e->bytes <= c->l3_limit &&
+        (e->ref || (c->ctx_sig && popcnt64(e->sig & c->ctx_sig) >= 2u))) {
+        e->tier = 0u;
+        c->l3_bytes += e->bytes;
+        ++c->l3_promotions;
+        demote_l3_if_needed(c);
+    }
+    if (e->tier == 0u)
+        ++c->l3_hits;
+    e->ref = 1;
     ++c->hits;
-    *rc = copy_out(&c->e[k].m, out) ? XKSM_OK : XKSM_ENOMEM;
+    *rc = copy_out(&e->m, out) ? XKSM_OK : XKSM_ENOMEM;
     return 1;
 }
 
@@ -290,9 +431,19 @@ void xksm__cache_put(xksm *x, const xksm_memory *m, int64_t generation)
     e->m.text = blob + nl + 1;
     e->blob = blob;
     e->generation = (uint64_t)generation;
+    e->sig = tok_sig64(m->text, m->text_len);
+    e->last_turn = c->ctx_turn;
     e->bytes = (uint32_t)cost;
     e->ref = 0; /* earns its bit on the first hit; a one-time scan is evicted first */
+    int hot = c->l3_limit && cost <= c->l3_limit &&
+              (c->ctx_sig != 0ull && popcnt64(e->sig & c->ctx_sig) >= 2u);
+    e->tier = (uint8_t)(hot ? 0u : 1u);
     c->bytes += cost;
+    if (hot) {
+        c->l3_bytes += cost;
+        ++c->l3_promotions;
+        demote_l3_if_needed(c);
+    }
     c->slot[find(c, m->id)] = (int32_t)k;
 }
 
@@ -350,4 +501,87 @@ void xksm_cache_stats(const xksm *x, xksm_cache_info *out)
     out->bytes = c->bytes;
     out->byte_limit = c->limit;
     out->percent = (int)c->pct;
+}
+
+void xksm__cache_set_context(xksm *x, const char *text, size_t len, uint64_t turn)
+{
+    struct xksm_cache *c = x ? x->cache : NULL;
+    if (!c)
+        return;
+    c->ctx_sig = tok_sig64(text, len);
+    c->ctx_turn = turn;
+}
+
+void xksm__cache_set_l3_limit(xksm *x, size_t bytes)
+{
+    struct xksm_cache *c = x ? x->cache : NULL;
+    if (!c)
+        return;
+    c->l3_limit = bytes;
+    demote_l3_if_needed(c);
+}
+
+size_t xksm__cache_l3_bytes(const xksm *x)
+{
+    const struct xksm_cache *c = x ? x->cache : NULL;
+    return c ? c->l3_bytes : 0u;
+}
+
+/* Fast cached-first recall: scan resident Tier-0 (L3-hot) and Tier-1 (RAM) entries for
+ * generation-valid matches with token-signature overlap >= min_bits against active ctx_sig. */
+size_t xksm__cache_recall_hot(xksm *x, xksm_id *ids, double *scores, size_t cap,
+                              uint32_t min_bits)
+{
+    struct xksm_cache *c = x ? x->cache : NULL;
+    if (!c || !c->size || !c->ctx_sig || !ids || !cap)
+        return 0;
+    int64_t current = art_change_counter(c->db);
+    if (current < 0)
+        return 0;
+    size_t n = 0;
+    uint32_t ctx_bits = popcnt64(c->ctx_sig);
+    double denom = ctx_bits > 0u ? (double)ctx_bits : 1.0;
+    uint32_t i = 0;
+    while (i < c->size) {
+        entry *e = &c->e[i];
+        if (e->generation != (uint64_t)current) {
+            drop(c, i);
+            continue;
+        }
+        uint32_t ov = popcnt64(e->sig & c->ctx_sig);
+        if (ov >= min_bits) {
+            double sc = (double)ov / denom + (e->tier == 0u ? 0.15 : 0.0);
+            /* Promote high-overlap RAM hit into 8 MiB Tier-0 L3-hot */
+            if (e->tier == 1u && c->l3_limit && e->bytes <= c->l3_limit) {
+                e->tier = 0u;
+                c->l3_bytes += e->bytes;
+                ++c->l3_promotions;
+            }
+            e->ref = 1;
+            e->last_turn = c->ctx_turn;
+            if (n < cap) {
+                size_t pos = n++;
+                while (pos > 0 && scores && scores[pos - 1] < sc) {
+                    ids[pos] = ids[pos - 1];
+                    scores[pos] = scores[pos - 1];
+                    --pos;
+                }
+                ids[pos] = e->m.id;
+                if (scores)
+                    scores[pos] = sc;
+            } else if (scores && sc > scores[cap - 1]) {
+                size_t pos = cap - 1;
+                while (pos > 0 && scores[pos - 1] < sc) {
+                    ids[pos] = ids[pos - 1];
+                    scores[pos] = scores[pos - 1];
+                    --pos;
+                }
+                ids[pos] = e->m.id;
+                scores[pos] = sc;
+            }
+        }
+        ++i;
+    }
+    demote_l3_if_needed(c);
+    return n;
 }

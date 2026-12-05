@@ -3512,9 +3512,9 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
                    ms->q4.map_len >= n_slots * 64ull && ms->q4n.map_len >= n_slots * 4ull);
     int have_bin = (have_q4 && ms->bin.ptr && ms->bin.map_len >= n_slots * 16ull);
     int has_avx2 = (art_simd_detect() == ART_SIMD_AVX2_FMA_F16C);
-    /* Adaptive dispatch: use F16 directly wherever it outperforms Q4 (small stores <8192 slots,
-     * non-AVX2 CPUs, dim!=128, wide top-K >512, or XKSM_FORCE_F16). Always exact-rescore top-K
-     * against vectors.f16 when Q4 or Binary pre-filtering runs. */
+    /* Q4-first memory recall: whenever Q4 slabs and AVX2 are present (unless XKSM_FORCE_F16),
+     * scan all memory vectors in Q4 (or Binary -> Q4 above 500k) so host RAM/L3 stays free
+     * for strictly IEEE-754 F16 n-grams (uni/bi/tri/quad/infini). */
     int scan_mode = 0; /* 0 = F16 direct, 1 = Q4 -> F16, 2 = Binary -> Q4 -> F16 */
     if (!force_f16 && have_q4 && has_avx2 && limit <= 512u) {
         if (force_bin && have_bin)
@@ -3523,7 +3523,7 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
             scan_mode = 1;
         else if (n_slots > 500000ull && have_bin)
             scan_mode = 2;
-        else if (n_slots >= 8192ull)
+        else
             scan_mode = 1;
     }
 
