@@ -1,13 +1,17 @@
 //! The subset of include/xksm.h the interface uses. Every struct is #[repr(C)] and matches
 //! the C definition field for field (C enums are int).
-#![allow(non_camel_case_types, dead_code)]
+#![allow(non_camel_case_types)]
 use std::os::raw::{c_char, c_int};
 
 pub type xksm_status = c_int;
 pub const XKSM_OK: xksm_status = 0;
+#[cfg(test)]
 pub const XKSM_EINVAL: xksm_status = 1;
+#[cfg(test)]
 pub const XKSM_ENOMEM: xksm_status = 2;
+#[cfg(test)]
 pub const XKSM_EIO: xksm_status = 3;
+#[cfg(test)]
 pub const XKSM_ESCHEMA: xksm_status = 4;
 pub const XKSM_ENOTFOUND: xksm_status = 5;
 pub const XKSM_EXISTS: xksm_status = 6;
@@ -221,6 +225,141 @@ pub struct xksm_config {
     pub auto_rebuild_threshold: c_int,
     pub github_repo: [c_char; 256],
     pub backup_schedule: [c_char; 32],
+    pub cache_mb: c_int,
+    pub l3_buffer_mb: c_int,
+    pub ngram_residency: [c_char; 16],
+}
+
+pub const XKSM_HOOK_RING_CAP: usize = 64;
+pub const XKSM_TELEMETRY_HIST: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct xksm_telemetry {
+    pub l3_budget_bytes: u64,
+    pub l3_hot_q4_bytes: u64,
+    pub l3_hot_slots: u64,
+    pub cold_stream_q4_bytes: u64,
+    pub ram_limit_bytes: u64,
+    pub ram_cache_bytes: u64,
+    pub ram_ngram_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub vec_f16_bytes: u64,
+    pub vec_q4_bytes: u64,
+    pub vec_q4n_bytes: u64,
+    pub vec_bin_bytes: u64,
+    pub scans_f16: u64,
+    pub scans_q4: u64,
+    pub scans_bin: u64,
+    pub q4_rescores: u64,
+    pub last_scan_us: u64,
+    pub last_scan_mode: u32,
+    pub quant_ready: u32,
+    pub vocab_unigrams: u64,
+    pub vocab_bigrams: u64,
+    pub vocab_bytes: u64,
+    pub ngram_buckets: u64,
+    pub ngram_bytes: u64,
+    pub ngram_trained_words: u64,
+    pub ngram_in_ram: u32,
+    pub ngram_precision_bits: u32,
+    pub ngram_embed_calls: u64,
+    pub ngram_word_hits: u64,
+    pub ngram_oov_hits: u64,
+    pub ngram_bigram_hits: u64,
+    pub ngram_queries_enhanced: u64,
+    pub last_embed_us: u64,
+    pub hook_inject_total: u64,
+    pub hook_ring_count: u32,
+    pub hook_ring_cap: u32,
+    pub recent_scan_us: [u32; XKSM_TELEMETRY_HIST],
+    pub recent_hook_us: [u32; XKSM_TELEMETRY_HIST],
+    pub bytes_read_total: u64,
+    pub bytes_written_total: u64,
+    pub vec_slots_scanned_total: u64,
+    pub vec_scan_us_total: u64,
+    pub last_scan_slots: u64,
+    pub tokens_embedded_total: u64,
+    pub embed_us_total: u64,
+    pub recalls_total: u64,
+    pub recalls_injected: u64,
+    pub recall_hits_verbal: u64,
+    pub recall_hits_code: u64,
+    pub recall_mmr_drops: u64,
+    pub recall_gate_drops: u64,
+    pub recall_chars_total: u64,
+    pub recall_us_total: u64,
+    pub last_recall_us: u64,
+    pub recent_recall_us: [u32; XKSM_TELEMETRY_HIST],
+    pub md_files_total: u64,
+    pub md_bytes_total: u64,
+    pub md_synced_total: u64,
+    pub md_dirty_count: u64,
+    pub md_last_sync_us: i64,
+    pub build_state: u32,
+    pub build_phase: u32,
+    pub build_trigger: u32,
+    pub build_pad: u32,
+    pub build_done: u64,
+    pub build_total: u64,
+    pub build_started_us: i64,
+    pub build_last_ms: u64,
+    pub build_rate_ops_s: u64,
+    pub build_rate_kib_s: u64,
+    pub db_tokens_total: u64,
+    pub vocab_tokens_total: u64,
+    pub bigram_tokens_total: u64,
+    pub ngram_active_buckets: u64,
+    pub ngram_tokens_total: u64,
+    pub ngram_base_bytes: u64,
+    pub mgram_bigrams: u64,
+    pub mgram_trigrams: u64,
+    pub mgram_quadgrams: u64,
+    pub mgram_bytes: u64,
+    pub trigram_tokens_total: u64,
+    pub quadgram_tokens_total: u64,
+    pub infini_tokens_indexed: u64,
+    pub infini_docs_indexed: u64,
+    pub infini_bytes: u64,
+    pub infini_queries_total: u64,
+    pub infini_max_match_len: u64,
+    pub pteca_tokens_ingested: u64,
+    pub pteca_tokens_generated: u64,
+    pub pteca_per_tok_embeds_injected: u64,
+    pub pteca_per_tok_embeds_recalled: u64,
+    pub pteca_bi_hits: u64,
+    pub pteca_tri_hits: u64,
+    pub pteca_quad_hits: u64,
+    pub pteca_infini_hits: u64,
+    pub pteca_kv_prefix_preserved: u64,
+    pub pteca_kv_delta_skips: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct xksm_hook_event {
+    pub seq: u64,
+    pub timestamp_us: i64,
+    pub latency_us: u32,
+    pub memories_injected: u32,
+    pub chars_injected: u32,
+    pub ngram_hits: u32,
+    pub bigram_hits: u32,
+    pub oov_hits: u32,
+    pub scan_mode: u32,
+    pub payload_len: u32,
+    pub trigram_hits: u32,
+    pub quadgram_hits: u32,
+    pub infini_hits: u32,
+    pub infini_max_len: u32,
+    pub per_tok_injected: u32,
+    pub per_tok_recalled: u32,
+    pub kv_delta_skips: u32,
+    pub harness: [c_char; 24],
+    pub event: [c_char; 32],
+    pub session: [c_char; 64],
+    pub query: [c_char; 256],
+    pub payload: [c_char; 1596],
 }
 
 #[repr(C)]
@@ -258,6 +397,7 @@ extern "C" {
     pub fn xksm_set_embed_threads(db: *mut xksm, threads: c_int) -> c_int;
     pub fn xksm_get_embed_threads(db: *const xksm) -> c_int;
     pub fn xksm_cache_set_percent(db: *mut xksm, percent: c_int) -> c_int;
+    pub fn xksm_cache_set_byte_limit(db: *mut xksm, bytes: usize);
     pub fn xksm_memory_get(db: *mut xksm, id: i64, out: *mut xksm_memory) -> xksm_status;
     pub fn xksm_memory_free(m: *mut xksm_memory);
     pub fn xksm_memory_delete(db: *mut xksm, id: i64) -> xksm_status;
@@ -356,7 +496,6 @@ extern "C" {
     pub fn xksm_change_counter(db: *mut xksm) -> i64;
     pub fn xksm_sha256_digest(data: *const u8, n: usize, out: *mut u8);
     pub fn xksm_sha3_512_digest(data: *const u8, n: usize, out: *mut u8);
-    pub fn xksm_mlkem1024_keygen(ek: *mut u8, dk: *mut u8) -> xksm_status;
     pub fn xksm_source_sha256(
         db: *mut xksm,
         source: i64,
@@ -391,11 +530,20 @@ extern "C" {
     pub fn xksm_auto_threads(recall_out: *mut c_int, embed_out: *mut c_int);
     pub fn xksm_config_defaults(cfg: *mut xksm_config);
     pub fn xksm_config_path(buf: *mut c_char, cap: usize) -> xksm_status;
-    pub fn xksm_config_load(cfg: *mut xksm_config) -> xksm_status;
     pub fn xksm_config_load_file(cfg: *mut xksm_config) -> xksm_status;
     pub fn xksm_config_save(cfg: *const xksm_config) -> xksm_status;
     pub fn xksm_engine_stats(db: *mut xksm, out: *mut xksm_engine_info) -> xksm_status;
     pub fn xksm_lex_rebuild(db: *mut xksm) -> xksm_status;
+    pub fn xksm_vector_rebuild_quant(db: *mut xksm) -> xksm_status;
+    pub fn xksm_set_l3_budget(db: *mut xksm, bytes: usize) -> usize;
+    pub fn xksm_ngram_set_residency(db: *mut xksm, mode: *const c_char) -> xksm_status;
+    pub fn xksm_telemetry_get(db: *mut xksm, out: *mut xksm_telemetry) -> xksm_status;
+    pub fn xksm_hook_events_read(
+        db: *mut xksm,
+        out: *mut xksm_hook_event,
+        cap: usize,
+        count_out: *mut usize,
+    ) -> xksm_status;
     pub fn free(p: *mut std::ffi::c_void);
 }
 

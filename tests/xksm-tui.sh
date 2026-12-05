@@ -125,7 +125,7 @@ reg_no_color() {
         NO_COLOR=1 LC_ALL=C.UTF-8 XKSM_STORE=fixture.xksm "$T" --script s.script --snapshot snap --size 120x30 fixture.xksm > /dev/null) || return 1
     grep -q 'artichoke-v1' "$w/snap/engine.txt" || return 1
     grep -q 'SIMD ' "$w/snap/store.txt" || return 1
-    grep -q 'Backup and Export' "$w/snap/backup.txt" || return 1
+    grep -q 'Backup & Encrypt' "$w/snap/backup.txt" || return 1
     grep -q 'claude-code' "$w/snap/harnesses.txt" || return 1
     grep -q 'turn_recall_min' "$w/snap/config.txt" || return 1
 }
@@ -167,29 +167,31 @@ EOF
     grep -q 'backup written to ' "$w/snap/after-backup.txt" || return 1
     grep -q 'agents-.*\.xksm' "$w/snap/after-backup.txt" || return 1
     grep -q 'backup verified ' "$w/snap/after-verify.txt" || return 1
-    grep -q 'xksm backup --github' "$w/snap/after-verify.txt" || return 1
+    grep -q 'Page 1: Backup & Encrypt' "$w/snap/after-verify.txt" || return 1
     [ -f "$w/xdg/xks-memory/pq.pub" ] || return 1
     [ -f "$w/xdg/xks-memory/pq.key" ] || return 1
     grep -q 'PQ keypair: READY' "$w/snap/after-keygen.txt" || return 1
     grep -q 'CNSA2-ENC' "$w/snap/after-enc.txt" || return 1
 }
 
-# 6. --dump-tab supports all 8 tabs (old and new aliases)
+# 6. --dump-tab supports all 8 unified tabs (including legacy 'hooks' alias -> Tab 4)
 reg_dump_tab() {
     w=$D/reg_dumptab
     [ -d "$w" ] && find "$w" -depth -delete
     mkdir -p "$w/xdg"
     (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art) || return 1
-    for tab in sessions recall search memories engine embedding store backup harnesses config; do
+    for tab in sessions recall search memories engine embedding store backup harnesses config hooks; do
         XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
             LC_ALL=C.UTF-8 "$T" --dump-tab "$tab" --size 120x28 "$w/fixture.art" > "$w/dump-$tab.txt" || return 1
-        grep -q '1 Sessions' "$w/dump-$tab.txt" || return 1
+        grep -q '1 Sess' "$w/dump-$tab.txt" || return 1
+        grep -q '4 Eng+Hook' "$w/dump-$tab.txt" || return 1
     done
-    grep -q 'vectors.f16' "$w/dump-engine.txt" || return 1
-    grep -q 'vectors.f16' "$w/dump-embedding.txt" || return 1
+    grep -q 'L3 Hot Q4' "$w/dump-engine.txt" || return 1
+    grep -q 'L3 Hot Q4' "$w/dump-embedding.txt" || return 1
     grep -q 'Query' "$w/dump-recall.txt" || return 1
     grep -q 'Query' "$w/dump-search.txt" || return 1
-    grep -q 'config.ini Fields (17 parameters)' "$w/dump-config.txt" || return 1
+    grep -q 'config.ini Fields (20 parameters)' "$w/dump-config.txt" || return 1
+    grep -q 'Live Hook Monitor' "$w/dump-hooks.txt" || return 1
 }
 
 # 7. Tab 2 explain overlay + Tab 4 lex.inv rebuild & artichoke bench + Tab 5 mirror & doctor
@@ -256,6 +258,68 @@ EOF
     grep -q '\[SAVED\]' "$w/snap/saved.txt" || return 1
 }
 
+# 9. Unified Tab 4 (4 Eng+Hook): L3 8MiB / RAM 256MiB / KV-Cache Safe / Multi-Order F16 N-Grams / Live Hook Monitor & Payload Inspector
+reg_engine_and_hooks_tab() {
+    w=$D/reg_eh
+    [ -d "$w" ] && find "$w" -depth -delete
+    mkdir -p "$w/snap" "$w/xdg"
+    cat > "$w/eh.script" <<'EOF'
+4
+Snap:overview
+Enter
+Snap:payload
+Left
+EOF
+    (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art &&
+        printf 'lattice cache eviction\n' | XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
+        XKSM_STORE=fixture.art "$XKSM_CLI" context --harness agy --session sess-live-1 > /dev/null &&
+        XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
+        LC_ALL=C.UTF-8 XKSM_STORE=fixture.art "$T" --script eh.script --snapshot snap --size 160x36 fixture.art > /dev/null &&
+        XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
+        LC_ALL=C.UTF-8 XKSM_STORE=fixture.art "$T" --dump-tab hooks --size 160x36 fixture.art > "$w/dump-hooks-alias.txt") || return 1
+    grep -q 'L3 Hot Q4' "$w/snap/overview.txt" || return 1
+    grep -q 'Host RAM Buf' "$w/snap/overview.txt" || return 1
+    grep -q 'KV-Cache Safe' "$w/snap/overview.txt" || return 1
+    grep -q 'F16 Char NG' "$w/snap/overview.txt" || return 1
+    grep -q 'Bi/Tri/Quad' "$w/snap/overview.txt" || return 1
+    grep -q 'Infini-Gram' "$w/snap/overview.txt" || return 1
+    grep -q 'Per-Tok Embed' "$w/snap/overview.txt" || return 1
+    grep -q 'PTECA Hits' "$w/snap/overview.txt" || return 1
+    grep -q 'Q4+Bin KV DB' "$w/snap/overview.txt" || return 1
+    grep -q 'Scan Tput' "$w/snap/overview.txt" || return 1
+    grep -q 'I/O Data Rate' "$w/snap/overview.txt" || return 1
+    grep -q 'Recall Stats' "$w/snap/overview.txt" || return 1
+    grep -q 'Live Hook Monitor' "$w/snap/overview.txt" || return 1
+    grep -q 'agy' "$w/snap/overview.txt" || return 1
+    grep -q 'Hook Payload #' "$w/snap/payload.txt" || return 1
+    grep -q 'Per-Tok Emb: INJ' "$w/snap/payload.txt" || return 1
+    grep -q 'KV-Delta Skips:' "$w/snap/payload.txt" || return 1
+    grep -q 'lattice cache eviction' "$w/snap/payload.txt" || return 1
+    grep -q 'Live Hook Monitor' "$w/dump-hooks-alias.txt" || return 1
+}
+
+# 10. Tab 6 paired [1] Backup & Encrypt <-> [2] Decrypt & Import sub-pages
+reg_backup_paired_pages() {
+    w=$D/reg_bp
+    [ -d "$w" ] && find "$w" -depth -delete
+    mkdir -p "$w/snap" "$w/xdg"
+    cat > "$w/s.script" <<'EOF'
+6
+Snap:page1
+Right
+Snap:page2
+Left
+Snap:back1
+EOF
+    (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art &&
+        XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
+        LC_ALL=C.UTF-8 XKSM_STORE=fixture.art "$T" --script s.script --snapshot snap --size 140x32 fixture.art > /dev/null) || return 1
+    grep -q 'Page 1: Backup & Encrypt' "$w/snap/page1.txt" || return 1
+    grep -q 'Page 2: Decrypt & Import' "$w/snap/page2.txt" || return 1
+    grep -q 'Decrypt (.enc):' "$w/snap/page2.txt" || return 1
+    grep -q 'Page 1: Backup & Encrypt' "$w/snap/back1.txt" || return 1
+}
+
 check_reg reg_help_80x20
 check_reg reg_delete_last
 check_reg reg_no_color
@@ -264,6 +328,8 @@ check_reg reg_backup_tab
 check_reg reg_dump_tab
 check_reg reg_explain_engine_store
 check_reg reg_harnesses_and_config
+check_reg reg_engine_and_hooks_tab
+check_reg reg_backup_paired_pages
 
 echo "xksm-tui: $((n - fails + reg_total - reg_ok))/$n golden screens + $reg_ok/$reg_total regressions passed"
 [ "$fails" = 0 ]

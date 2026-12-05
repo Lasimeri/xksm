@@ -159,7 +159,7 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
     if (!data)
         data = "";
     memset(res, 0, sizeof *res);
-    if (len > XKSM_MAX_SOURCE)
+    if (XKSM_MAX_SOURCE && len > XKSM_MAX_SOURCE)
         return xksm__fail(x, XKSM_EINVAL, "%s: %zu bytes; limit %zu", uri, len, XKSM_MAX_SOURCE);
     if (!xksm__utf8_valid(data, len))
         return xksm__fail(x, XKSM_EINVAL, "%s: not valid UTF-8 text", uri);
@@ -179,9 +179,8 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
     size_t hlen = opts->header ? strlen(opts->header) : 0;
     if (hlen > 1024 || (hlen && !xksm__utf8_valid((const unsigned char *)opts->header, hlen)))
         return xksm__fail(x, XKSM_EINVAL, "header longer than 1024 bytes or not UTF-8");
-    if (target < 64 || target > XKSM_MAX_SOURCE)
-        return xksm__fail(x, XKSM_EINVAL, "chunk_target %zu outside 64..%zu", target,
-                          XKSM_MAX_SOURCE);
+    if (target < 64 || (XKSM_MAX_SOURCE && target > XKSM_MAX_SOURCE))
+        return xksm__fail(x, XKSM_EINVAL, "chunk_target %zu below 64", target);
 
     static const char *const kind_name[] = {"text", "text", "markdown", "json", "jsonl", "csv"};
     uint8_t sum[32];
@@ -193,7 +192,7 @@ xksm_status xksm_import_buffer(xksm *x, const char *uri, const void *data, size_
     size_t *rec_of = NULL;   /* structured: record index of each span */
     char *hbuf = NULL;       /* header + chunk */
     size_t hcap = 0;
-    size_t max_chunk = XKSM_MAX_TEXT - hlen;
+    size_t max_chunk = (XKSM_MAX_TEXT ? XKSM_MAX_TEXT : ((size_t)16 << 20)) - hlen;
     if (structured) {
         int kind = fmt == XKSM_FMT_JSON ? XKSM_ST_JSON : fmt == XKSM_FMT_JSONL ? XKSM_ST_JSONL
                                                                          : XKSM_ST_CSV;
@@ -354,7 +353,7 @@ xksm_status xksm_import_file(xksm *x, const char *path, const xksm_import_opts *
             return xksm__fail(x, XKSM_EIO, "read %s failed (directory)", path);
         }
         if (S_ISREG(sb.st_mode)) {
-            if ((uint64_t)sb.st_size > XKSM_MAX_SOURCE) {
+            if (XKSM_MAX_SOURCE && (uint64_t)sb.st_size > XKSM_MAX_SOURCE) {
                 fclose(f);
                 return xksm__fail(x, XKSM_EINVAL, "%s: larger than %zu bytes", path,
                                   XKSM_MAX_SOURCE);
@@ -379,7 +378,7 @@ xksm_status xksm_import_file(xksm *x, const char *path, const xksm_import_opts *
     xksm_status rc = XKSM_OK;
     while (buf) {
         if (n == cap) {
-            if (cap > XKSM_MAX_SOURCE) { /* read one byte past the limit: refuse */
+            if (XKSM_MAX_SOURCE && cap > XKSM_MAX_SOURCE) {
                 rc = xksm__fail(x, XKSM_EINVAL, "%s: larger than %zu bytes", path,
                                 XKSM_MAX_SOURCE);
                 break;

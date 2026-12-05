@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### 0.7.0-dev - 2026-12-05
+
+**Strict `8 MiB` L3 + `256 MiB` Host RAM + Unlimited Disk Tiering, Adaptive RWHT Q4 + 1-Bit Binary KV Vector Engine, Active Context-Enhancing F16 N-Grams (RAM or Disk), Cross-Process `telemetry.bin` Ring, and Real-Time 9-Tab `xksm-tui` with Live Hook Injection Monitor.**
+
+- **Strict Tiered Memory Hierarchy (`8 MiB` L3 / `256 MiB` Host RAM / Unlimited Disk)**:
+  - `l3_buffer_mb = 8` (`XKSM_L3_BYTES_DEFAULT = 8 MiB`, env `XKSM_L3_MB`): hard-caps the hot L3 Q4+Q4n working set at `<= 8 MiB` (`123,361` hot slots at `68 B/slot`) using `_MM_HINT_T0` prefetch + `POSIX_MADV_WILLNEED`, while cold overflow slots beyond `8 MiB` stream via non-temporal `_MM_HINT_NTA` + `POSIX_MADV_SEQUENTIAL` so cold scans cannot evict the `8 MiB` hot set from CPU L3 cache.
+  - `cache_mb = 256` (`XKSM_CACHE_BYTES_DEFAULT = 256 MiB`, env `XKSM_CACHE_MB`): fixed `256 MiB` Host RAM buffer for cached hot records and query state.
+  - Unlimited on-disk storage (`XKSM_MAX_SOURCE = 0`, `XKSM_MAX_TEXT = 0`): default live store root moved to `~/XKS-memories/.index/agents.art`.
+- **Adaptive RWHT Orthogonal-Rotated Q4 + 1-Bit Binary KV Vector Database (`src/vector/quant.c`, `src/vector/store.c`, `src/artichoke/artichoke_store.c`)**:
+  - Deterministic `128x128` Randomized Walsh-Hadamard Transform (`RWHT`, exact orthonormal `Q = H * D`, zero matrix storage, `O(D log D)` butterfly) applied to pack `vectors.q4` (`64 B/vec` symmetric int4), `vectors.q4n` (`4 B/vec` F32 norm), and `vectors.bin` (`16 B/vec` 1-bit sign).
+  - AVX2 `vpmaddubsw` + `vpmaddwd` Q4 dot-product kernel + F16 exact rescoring of top candidates (`max(limit * 4, ceil(512 / nw), 128)` per worker so 1T and multi-thread lock identical `Recall@10`).
+  - Automatic F16/Q4 crossover: uses F16 VEX scan whenever F16 outperforms Q4 (`active <= 32,768`), and switches transparently to L3-bounded Q4 + F16 exact rescoring above `32,768` vectors (`XKSM_VEC_SCAN=auto|f16|q4|bin`).
+- **Active Context-Enhancing Dynamic F16 N-Grams (`64 MiB` Base -> Auto-Doubling 2x) & Dynamic Bigrams (`src/semantic/semantic.c`)**:
+  - `ngrams.f16` starts at **`64.00 MiB` base** (`262,144` buckets x `128` IEEE-754 F16) and **grows dynamically by 2x (`64 -> 128 -> 256 MiB+`)** whenever active bucket fill exceeds `75%` as memories and vocabulary grow; stored **strictly in IEEE-754 F16 (never Q4)** and persists exact `active_buckets` and `total_ngram_tokens` in `art_ngram_hdr`.
+  - Word bigrams (`w1\x1fw2` in `vocab.f16`) scale dynamically (`32,768 + vocab/3`, no fixed 32k cap); all vector slabs (`vectors.f16`/`q4`/`q4n`/`bin`), `vocab.f16`, `ngrams.f16`, and `lex.inv` grow dynamically as memories are added.
+  - Optional residency via `ngram_residency = ram|disk` (`XKSM_NGRAM_MODE`, default `ram`), bit-identical (`memcmp == 0`) in both modes, actively fused on every embed (`0.85*vocab + 0.15*norm(ngram)` + OOV + bigrams).
+  - Exact database & n-gram token inventory (`db_tokens_total`, `vocab_tokens_total`, `bigram_tokens_total`, `ngram_active_buckets`, `ngram_tokens_total`, `ngram_base_bytes`) exposed in `xksm_telemetry`, `xksm info`, and the redesigned 4-panel Tab `4 Engine` dashboard.
+- **5-Harness Pre-Tool & Pre-Turn Dynamic Recall (DB + F16 N-Grams Only)**:
+  - `omp` (`integrations/omp/xks-memory.ts`, stamped to all `~/.omp` profiles) now wires `tool_call` (`PreToolUse`, `4000 ms` non-blocking guard), `context` (`PreTurn` before every model call), `before_agent_start` (`UserPromptSubmit`), and error-inclusive `tool_result` (`PostToolUse`).
+  - Recall reads strictly from Artichoke DB + F16 n-grams (never opens or reads plain-text `.md` files during recall; proved in `test_md_coherence` by deleting `.md` files before `omp PreToolUse`).
+- **Cross-Process Lock-Free Telemetry & Hook Injection Ring (`telemetry.bin`, `cli/harness.c`)**:
+  - `135,168 B` shared `mmap` file (`4096 B` `ARTTLM01` atomic counter header + `64 x 2048 B` lock-free ring buffer).
+  - Records every vector scan (`f16` / `q4` / `bin`), scan latency, F16 n-gram embed/word/OOV/bigram hit counters, and verbatim hook injected payloads (up to `1623` UTF-8 bytes) across all harnesses (`agy`, `claude-code`, `omp`, `codex`, `cursor`, `context`).
+- **Real-Time 9-Tab `xksm-tui` (`tui/`)**:
+  - **Zero `#[allow(dead_code)]`** anywhere in the Rust codebase; passes `cargo clippy --all-targets -- -D warnings` with `0` warnings.
+  - Upgraded **Tab 4 `4 Engine`**: dual-row 50/50 live `200 ms` monitoring dashboard with memory tiers (`L3 Hot Q4 / 8 MiB`, `Host RAM Buf / 256 MiB`, live `/proc` Process RSS + Host Avail RAM, `Disk Unlimited`, Plain-Text `.md` sync parity), real-time performance metrics (`GFLOP/s`, `Mvec/s`, rolling Read/Write I/O data rates, Recall hit rate / verbal vs code / MMR & gate drops / avg chars, 32-sample Scan/Recall/Hook sparklines, F16 n-gram `RAM <-> Disk` `N` toggle), and the live **DB Build & Login Service Monitor** (`build_state`, `phase 1..6`, progress bar, `items/s`, `KiB/s`, `systemd --user xksm-login-build.service` status, `M` `.md` sync, `R` full `.md -> DB` rebuild).
+  - Upgraded **Tab 6 `6 Backup`**: paired **`[1] Backup & Encrypt`** and **`[2] Decrypt & Import`** sub-pages (`Left`/`Right`/`Space` switches pages) pairing ML-KEM-1024 + ChaCha20-Poly1305 encrypted backup/export/GitHub escrow with one-key `.enc` decryption (`D`), file/directory import (`I`), local/GitHub restore (`r`/`G`), merge (`m`), and `.md` sync (`M`).
+  - New **Tab 9 `9 Hooks` (Live Hook Injection Monitor)**: real-time harness-filterable (`h`) event stream with latency sparkline and scrollable verbatim injected payload inspector (`Enter`/`Right`).
+  - Upgraded **Tab 8 `8 Config`**: 20-key `config.ini` editor adding `cache_mb`, `l3_buffer_mb`, `ngram_residency`, and `max_per_session` / cache tuning.
+  - Compact 80-column tab header (`74 <= 78` chars); verified with `25/25` Rust unit tests and `53/53` golden + `10/10` regression checks.
+- **Zero-Data-Loss Plain-Text `.md` Source of Truth & Login Rebuild Service (`src/core/mirror.c`, `integrations/systemd/xksm-login-build.service`)**:
+  - Every logged memory (harness turns AND standalone notes/CLI/MCP writes) is persisted atomically (`temp + fsync + rename`) as plain-text `.md` inside `~/XKS-memories` and actively synced with the Host RAM cache and Artichoke DB.
+  - New CLI commands `xksm sync-md` and `xksm login-build [--force-rebuild] [--warm-ram]` (alias `rebuild-from-md`) reconcile `.md <-> DB`, auto-recover from total DB loss/crash, build semantic + F16 n-grams + RWHT Q4/Bin + `lex.inv`, and warm the `256 MiB` RAM cache + `8 MiB` L3 hot Q4 tail.
+  - `tools/install.sh` automatically installs and enables `~/.config/systemd/user/xksm-login-build.service` (`WantedBy=default.target`) so every login after a restart or crash rebuilds/syncs the database and warms RAM.
+- **5-Harness Pre-Turn Dynamic Recall & Contextual Coherence (`cli/harness.c`, `integrations/omp/xks-memory.ts`)**:
+  - `omp` `context` hook now runs `PreTurn` before every model call using recent turn + conversation context (zero self-echo, append-only KV-cache safe); `tool_result` no longer skips error outputs; mid-turn queries across all 5 harnesses (`omp`, `agy`, `claude-code`, `codex`, `cursor`) stay anchored to both active step and prompt goal; `sanitize_excerpt()` + `coherent_cut()` strip nested `<xks-memory-reference>` wrappers and prevent mid-word truncation; verified by `test_md_coherence` (`21/21` crash recovery + `5/5` harness coherence).
+- **Pure x86_64 Focus**: streamlined build, SIMD dispatch, and documentation strictly for x86_64 host CPUs.
+
 ## 0.6.0 - 2026-12-04
 
 **Artichoke** zero-SQLite on-disk vectorized semantic database, 4-tier runtime F16 VEX SIMD

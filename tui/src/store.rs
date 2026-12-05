@@ -118,10 +118,202 @@ pub struct Config {
     pub auto_rebuild_threshold: i32,
     pub github_repo: String,
     pub backup_schedule: String,
+    pub cache_mb: i32,
+    pub l3_buffer_mb: i32,
+    pub ngram_residency: String,
+}
+
+#[derive(Clone, Default)]
+pub struct Telemetry {
+    pub l3_budget_bytes: u64,
+    pub l3_hot_q4_bytes: u64,
+    pub l3_hot_slots: u64,
+    pub cold_stream_q4_bytes: u64,
+    pub ram_limit_bytes: u64,
+    pub ram_cache_bytes: u64,
+    pub ram_ngram_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub vec_f16_bytes: u64,
+    pub vec_q4_bytes: u64,
+    pub vec_q4n_bytes: u64,
+    pub vec_bin_bytes: u64,
+    pub scans_f16: u64,
+    pub scans_q4: u64,
+    pub scans_bin: u64,
+    pub q4_rescores: u64,
+    pub last_scan_us: u64,
+    pub last_scan_mode: u32,
+    pub quant_ready: bool,
+    pub vocab_unigrams: u64,
+    pub vocab_bigrams: u64,
+    pub vocab_bytes: u64,
+    pub ngram_buckets: u64,
+    pub ngram_bytes: u64,
+    pub ngram_trained_words: u64,
+    pub ngram_in_ram: bool,
+    pub ngram_precision_bits: u32,
+    pub ngram_embed_calls: u64,
+    pub ngram_word_hits: u64,
+    pub ngram_oov_hits: u64,
+    pub ngram_bigram_hits: u64,
+    pub ngram_queries_enhanced: u64,
+    pub last_embed_us: u64,
+    pub hook_inject_total: u64,
+    pub hook_ring_count: u32,
+    pub hook_ring_cap: u32,
+    pub recent_scan_us: [u32; XKSM_TELEMETRY_HIST],
+    pub recent_hook_us: [u32; XKSM_TELEMETRY_HIST],
+    pub bytes_read_total: u64,
+    pub bytes_written_total: u64,
+    pub vec_slots_scanned_total: u64,
+    pub vec_scan_us_total: u64,
+    pub last_scan_slots: u64,
+    pub tokens_embedded_total: u64,
+    pub embed_us_total: u64,
+    pub recalls_total: u64,
+    pub recalls_injected: u64,
+    pub recall_hits_verbal: u64,
+    pub recall_hits_code: u64,
+    pub recall_mmr_drops: u64,
+    pub recall_gate_drops: u64,
+    pub recall_chars_total: u64,
+    pub recall_us_total: u64,
+    pub last_recall_us: u64,
+    pub recent_recall_us: [u32; XKSM_TELEMETRY_HIST],
+    pub md_files_total: u64,
+    pub md_bytes_total: u64,
+    pub md_synced_total: u64,
+    pub md_dirty_count: u64,
+    pub md_last_sync_us: i64,
+    pub build_state: u32,
+    pub build_phase: u32,
+    pub build_trigger: u32,
+    pub build_done: u64,
+    pub build_total: u64,
+    pub build_started_us: i64,
+    pub build_last_ms: u64,
+    pub build_rate_ops_s: u64,
+    pub build_rate_kib_s: u64,
+    pub db_tokens_total: u64,
+    pub vocab_tokens_total: u64,
+    pub bigram_tokens_total: u64,
+    pub ngram_active_buckets: u64,
+    pub ngram_tokens_total: u64,
+    pub ngram_base_bytes: u64,
+    pub mgram_bigrams: u64,
+    pub mgram_trigrams: u64,
+    pub mgram_quadgrams: u64,
+    pub mgram_bytes: u64,
+    pub trigram_tokens_total: u64,
+    pub quadgram_tokens_total: u64,
+    pub infini_tokens_indexed: u64,
+    pub infini_docs_indexed: u64,
+    pub infini_bytes: u64,
+    pub infini_queries_total: u64,
+    pub infini_max_match_len: u64,
+    pub pteca_tokens_ingested: u64,
+    pub pteca_tokens_generated: u64,
+    pub pteca_per_tok_embeds_injected: u64,
+    pub pteca_per_tok_embeds_recalled: u64,
+    pub pteca_bi_hits: u64,
+    pub pteca_tri_hits: u64,
+    pub pteca_quad_hits: u64,
+    pub pteca_infini_hits: u64,
+    pub pteca_kv_prefix_preserved: u64,
+    pub pteca_kv_delta_skips: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct HostMemInfo {
+    pub proc_rss_bytes: u64,
+    pub host_total_bytes: u64,
+    pub host_avail_bytes: u64,
+}
+
+pub fn read_host_mem() -> HostMemInfo {
+    let mut info = HostMemInfo::default();
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    info.proc_rss_bytes = kb.saturating_mul(1024);
+                }
+                break;
+            }
+        }
+    }
+    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    info.host_total_bytes = kb.saturating_mul(1024);
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    info.host_avail_bytes = kb.saturating_mul(1024);
+                }
+            }
+        }
+    }
+    info
+}
+
+pub fn probe_login_service() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let unit = format!("{xdg}/systemd/user/xksm-login-build.service");
+    if !Path::new(&unit).is_file() {
+        return "NOT INSTALLED (run install.sh)".into();
+    }
+    let en = Command::new("systemctl")
+        .args(["--user", "is-enabled", "xksm-login-build.service"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "installed".into());
+    let act = Command::new("systemctl")
+        .args(["--user", "is-active", "xksm-login-build.service"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ready".into());
+    format!("{en} / {act}")
+}
+
+#[derive(Clone)]
+pub struct HookEvent {
+    pub seq: u64,
+    pub timestamp_us: i64,
+    pub latency_us: u32,
+    pub memories_injected: u32,
+    pub chars_injected: u32,
+    pub ngram_hits: u32,
+    pub bigram_hits: u32,
+    pub oov_hits: u32,
+    pub scan_mode: u32,
+    pub trigram_hits: u32,
+    pub quadgram_hits: u32,
+    pub infini_hits: u32,
+    pub infini_max_len: u32,
+    pub per_tok_injected: u32,
+    pub per_tok_recalled: u32,
+    pub kv_delta_skips: u32,
+    pub harness: String,
+    pub event: String,
+    pub session: String,
+    pub query: String,
+    pub payload: String,
 }
 
 impl Config {
     fn from_c(raw: &xksm_config) -> Config {
+        let nr = cbuf_to_string(&raw.ngram_residency);
         Config {
             turn_recall_min: raw.turn_recall_min,
             turn_recall_max: raw.turn_recall_max,
@@ -140,6 +332,9 @@ impl Config {
             auto_rebuild_threshold: raw.auto_rebuild_threshold,
             github_repo: cbuf_to_string(&raw.github_repo),
             backup_schedule: cbuf_to_string(&raw.backup_schedule),
+            cache_mb: raw.cache_mb,
+            l3_buffer_mb: if raw.l3_buffer_mb > 0 { raw.l3_buffer_mb } else { 8 },
+            ngram_residency: if nr == "disk" { "disk".into() } else { "ram".into() },
         }
     }
 
@@ -162,6 +357,9 @@ impl Config {
         raw.auto_rebuild_threshold = self.auto_rebuild_threshold;
         write_cbuf(&mut raw.github_repo, &self.github_repo);
         write_cbuf(&mut raw.backup_schedule, &self.backup_schedule);
+        raw.cache_mb = self.cache_mb;
+        raw.l3_buffer_mb = self.l3_buffer_mb;
+        write_cbuf(&mut raw.ngram_residency, &self.ngram_residency);
         raw
     }
 }
@@ -563,6 +761,168 @@ impl Store {
 
     pub fn set_cache_percent(&self, percent: i32) -> i32 {
         unsafe { xksm_cache_set_percent(self.db, percent as c_int) }
+    }
+
+    pub fn set_cache_mb(&self, mb: i32) {
+        let bytes = if mb > 0 { (mb as usize) << 20 } else { 0 };
+        unsafe { xksm_cache_set_byte_limit(self.db, bytes) };
+    }
+
+    pub fn set_l3_budget_mb(&self, mb: i32) -> usize {
+        let bytes = (mb.clamp(1, 32) as usize) << 20;
+        unsafe { xksm_set_l3_budget(self.db, bytes) }
+    }
+
+    pub fn set_ngram_residency(&self, mode: &str) -> Result<(), String> {
+        let cm = c(mode);
+        self.check(unsafe { xksm_ngram_set_residency(self.db, cm.as_ptr()) })
+    }
+
+    pub fn rebuild_quant(&self) -> Result<(), String> {
+        self.check(unsafe { xksm_vector_rebuild_quant(self.db) })
+    }
+
+    pub fn telemetry(&self) -> Telemetry {
+        let mut raw: xksm_telemetry = unsafe { std::mem::zeroed() };
+        if unsafe { xksm_telemetry_get(self.db, &mut raw) } != XKSM_OK {
+            return Telemetry::default();
+        }
+        Telemetry {
+            l3_budget_bytes: raw.l3_budget_bytes,
+            l3_hot_q4_bytes: raw.l3_hot_q4_bytes,
+            l3_hot_slots: raw.l3_hot_slots,
+            cold_stream_q4_bytes: raw.cold_stream_q4_bytes,
+            ram_limit_bytes: raw.ram_limit_bytes,
+            ram_cache_bytes: raw.ram_cache_bytes,
+            ram_ngram_bytes: raw.ram_ngram_bytes,
+            disk_total_bytes: raw.disk_total_bytes,
+            vec_f16_bytes: raw.vec_f16_bytes,
+            vec_q4_bytes: raw.vec_q4_bytes,
+            vec_q4n_bytes: raw.vec_q4n_bytes,
+            vec_bin_bytes: raw.vec_bin_bytes,
+            scans_f16: raw.scans_f16,
+            scans_q4: raw.scans_q4,
+            scans_bin: raw.scans_bin,
+            q4_rescores: raw.q4_rescores,
+            last_scan_us: raw.last_scan_us,
+            last_scan_mode: raw.last_scan_mode,
+            quant_ready: raw.quant_ready != 0,
+            vocab_unigrams: raw.vocab_unigrams,
+            vocab_bigrams: raw.vocab_bigrams,
+            vocab_bytes: raw.vocab_bytes,
+            ngram_buckets: raw.ngram_buckets,
+            ngram_bytes: raw.ngram_bytes,
+            ngram_trained_words: raw.ngram_trained_words,
+            ngram_in_ram: raw.ngram_in_ram != 0,
+            ngram_precision_bits: raw.ngram_precision_bits,
+            ngram_embed_calls: raw.ngram_embed_calls,
+            ngram_word_hits: raw.ngram_word_hits,
+            ngram_oov_hits: raw.ngram_oov_hits,
+            ngram_bigram_hits: raw.ngram_bigram_hits,
+            ngram_queries_enhanced: raw.ngram_queries_enhanced,
+            last_embed_us: raw.last_embed_us,
+            hook_inject_total: raw.hook_inject_total,
+            hook_ring_count: raw.hook_ring_count,
+            hook_ring_cap: raw.hook_ring_cap,
+            recent_scan_us: raw.recent_scan_us,
+            recent_hook_us: raw.recent_hook_us,
+            bytes_read_total: raw.bytes_read_total,
+            bytes_written_total: raw.bytes_written_total,
+            vec_slots_scanned_total: raw.vec_slots_scanned_total,
+            vec_scan_us_total: raw.vec_scan_us_total,
+            last_scan_slots: raw.last_scan_slots,
+            tokens_embedded_total: raw.tokens_embedded_total,
+            embed_us_total: raw.embed_us_total,
+            recalls_total: raw.recalls_total,
+            recalls_injected: raw.recalls_injected,
+            recall_hits_verbal: raw.recall_hits_verbal,
+            recall_hits_code: raw.recall_hits_code,
+            recall_mmr_drops: raw.recall_mmr_drops,
+            recall_gate_drops: raw.recall_gate_drops,
+            recall_chars_total: raw.recall_chars_total,
+            recall_us_total: raw.recall_us_total,
+            last_recall_us: raw.last_recall_us,
+            recent_recall_us: raw.recent_recall_us,
+            md_files_total: raw.md_files_total,
+            md_bytes_total: raw.md_bytes_total,
+            md_synced_total: raw.md_synced_total,
+            md_dirty_count: raw.md_dirty_count,
+            md_last_sync_us: raw.md_last_sync_us,
+            build_state: raw.build_state,
+            build_phase: raw.build_phase,
+            build_trigger: raw.build_trigger,
+            build_done: raw.build_done,
+            build_total: raw.build_total,
+            build_started_us: raw.build_started_us,
+            build_last_ms: raw.build_last_ms,
+            build_rate_ops_s: raw.build_rate_ops_s,
+            build_rate_kib_s: raw.build_rate_kib_s,
+            db_tokens_total: raw.db_tokens_total,
+            vocab_tokens_total: raw.vocab_tokens_total,
+            bigram_tokens_total: raw.bigram_tokens_total,
+            ngram_active_buckets: raw.ngram_active_buckets,
+            ngram_tokens_total: raw.ngram_tokens_total,
+            ngram_base_bytes: raw.ngram_base_bytes,
+            mgram_bigrams: raw.mgram_bigrams,
+            mgram_trigrams: raw.mgram_trigrams,
+            mgram_quadgrams: raw.mgram_quadgrams,
+            mgram_bytes: raw.mgram_bytes,
+            trigram_tokens_total: raw.trigram_tokens_total,
+            quadgram_tokens_total: raw.quadgram_tokens_total,
+            infini_tokens_indexed: raw.infini_tokens_indexed,
+            infini_docs_indexed: raw.infini_docs_indexed,
+            infini_bytes: raw.infini_bytes,
+            infini_queries_total: raw.infini_queries_total,
+            infini_max_match_len: raw.infini_max_match_len,
+            pteca_tokens_ingested: raw.pteca_tokens_ingested,
+            pteca_tokens_generated: raw.pteca_tokens_generated,
+            pteca_per_tok_embeds_injected: raw.pteca_per_tok_embeds_injected,
+            pteca_per_tok_embeds_recalled: raw.pteca_per_tok_embeds_recalled,
+            pteca_bi_hits: raw.pteca_bi_hits,
+            pteca_tri_hits: raw.pteca_tri_hits,
+            pteca_quad_hits: raw.pteca_quad_hits,
+            pteca_infini_hits: raw.pteca_infini_hits,
+            pteca_kv_prefix_preserved: raw.pteca_kv_prefix_preserved,
+            pteca_kv_delta_skips: raw.pteca_kv_delta_skips,
+        }
+    }
+
+    pub fn hook_events(&self) -> Vec<HookEvent> {
+        let mut raw: Vec<xksm_hook_event> =
+            vec![unsafe { std::mem::zeroed() }; XKSM_HOOK_RING_CAP];
+        let mut count: usize = 0;
+        let rc = unsafe {
+            xksm_hook_events_read(self.db, raw.as_mut_ptr(), raw.len(), &mut count)
+        };
+        if rc != XKSM_OK || count == 0 {
+            return Vec::new();
+        }
+        raw.into_iter()
+            .take(count)
+            .map(|r| HookEvent {
+                seq: r.seq,
+                timestamp_us: r.timestamp_us,
+                latency_us: r.latency_us,
+                memories_injected: r.memories_injected,
+                chars_injected: r.chars_injected,
+                ngram_hits: r.ngram_hits,
+                bigram_hits: r.bigram_hits,
+                oov_hits: r.oov_hits,
+                scan_mode: r.scan_mode,
+                trigram_hits: r.trigram_hits,
+                quadgram_hits: r.quadgram_hits,
+                infini_hits: r.infini_hits,
+                infini_max_len: r.infini_max_len,
+                per_tok_injected: r.per_tok_injected,
+                per_tok_recalled: r.per_tok_recalled,
+                kv_delta_skips: r.kv_delta_skips,
+                harness: cbuf_to_string(&r.harness),
+                event: cbuf_to_string(&r.event),
+                session: cbuf_to_string(&r.session),
+                query: cbuf_to_string(&r.query),
+                payload: cbuf_to_string(&r.payload),
+            })
+            .collect()
     }
 
     pub fn auto_threads() -> (i32, i32) {
@@ -1192,6 +1552,28 @@ impl Store {
         args.push("export");
         args.extend_from_slice(extra_args);
         Self::run_xksm_for_store(store_path, &args)
+    }
+
+    pub fn cli_decrypt(store_path: &str, from_path: &str, to_path: &str) -> Result<String, String> {
+        Self::run_xksm_for_store(
+            store_path,
+            &["export", "--decrypt", "--from", from_path, "--to", to_path],
+        )
+    }
+
+    pub fn cli_sync_md(store_path: &str) -> Result<String, String> {
+        Self::run_xksm_for_store(store_path, &["sync-md"])
+    }
+
+    pub fn cli_login_build(store_path: &str, force_rebuild: bool) -> Result<String, String> {
+        if force_rebuild {
+            Self::run_xksm_for_store(
+                store_path,
+                &["login-build", "--force-rebuild", "--warm-ram", "--manual"],
+            )
+        } else {
+            Self::run_xksm_for_store(store_path, &["login-build", "--warm-ram", "--manual"])
+        }
     }
 
     pub fn cli_artichoke_port(src_sqlite: &str, dst_art: &str) -> Result<String, String> {

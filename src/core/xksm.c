@@ -74,6 +74,13 @@ xksm_status xksm_open(const char *path, xksm **out)
     rc = xksm__cache_init(x);
     if (rc == XKSM_OK && cfg.cache_percent != XKSM_CACHE_PCT_DEFAULT)
         (void)xksm_cache_set_percent(x, cfg.cache_percent);
+    if (rc == XKSM_OK)
+        xksm_cache_set_byte_limit(x, cfg.cache_mb > 0 ? ((size_t)cfg.cache_mb << 20) : 0u);
+    if (rc == XKSM_OK) {
+        (void)art_set_l3_budget(
+            x->art, (size_t)(cfg.l3_buffer_mb > 0 ? cfg.l3_buffer_mb : XKSM_L3_MB_DEFAULT) << 20);
+        (void)art_ngrams_set_ram(x->art, strcmp(cfg.ngram_residency, "disk") != 0);
+    }
     if (rc == XKSM_OK) {
         x->sched = xksm__sched_create();
         xksm__sched_load_kv(x);
@@ -140,6 +147,150 @@ xksm_status xksm_lex_rebuild(xksm *x)
     xksm_status rc = art_lex_rebuild(x->art);
     if (rc != XKSM_OK)
         return xksm__fail(x, rc, "lex rebuild: %s", art_errmsg(x->art));
+    return XKSM_OK;
+}
+
+size_t xksm_set_l3_budget(xksm *x, size_t bytes)
+{
+    return (x && x->art) ? art_set_l3_budget(x->art, bytes) : XKSM_L3_BYTES_DEFAULT;
+}
+
+size_t xksm_get_l3_budget(const xksm *x)
+{
+    return (x && x->art) ? art_get_l3_budget(x->art) : XKSM_L3_BYTES_DEFAULT;
+}
+
+xksm_status xksm_ngram_set_residency(xksm *x, const char *mode)
+{
+    if (!x || !x->art || !mode)
+        return XKSM_EINVAL;
+    if (!strcmp(mode, "ram"))
+        return art_ngrams_set_ram(x->art, 1);
+    if (!strcmp(mode, "disk"))
+        return art_ngrams_set_ram(x->art, 0);
+    return xksm__fail(x, XKSM_EINVAL, "ngram residency must be 'ram' or 'disk'");
+}
+
+const char *xksm_ngram_get_residency(const xksm *x)
+{
+    return (x && x->art && art_ngrams_in_ram(x->art)) ? "ram" : "disk";
+}
+
+xksm_status xksm_telemetry_get(xksm *x, xksm_telemetry *out)
+{
+    if (!x || !x->art || !out)
+        return XKSM_EINVAL;
+    xksm_cache_info ci;
+    xksm_cache_stats(x, &ci);
+    art_telem_snapshot(x->art, (uint64_t)ci.byte_limit, (uint64_t)ci.bytes, out);
+    return XKSM_OK;
+}
+
+xksm_status xksm_hook_event_record(xksm *x, const xksm_hook_event *ev)
+{
+    if (!x || !x->art || !ev)
+        return XKSM_EINVAL;
+    return art_telem_record_hook(x->art, ev);
+}
+
+xksm_status xksm_hook_events_read(xksm *x, xksm_hook_event *out, size_t cap, size_t *count_out)
+{
+    if (!x || !x->art || !count_out)
+        return XKSM_EINVAL;
+    return art_telem_read_hooks(x->art, out, cap, count_out);
+}
+
+void xksm_telemetry_record_recall(xksm *x, uint64_t recall_us, uint64_t verbal_hits,
+                                  uint64_t code_hits, uint64_t mmr_drops, uint64_t gate_drops,
+                                  uint64_t chars_injected)
+{
+    if (x && x->art)
+        art_telem_record_recall(x->art, recall_us, verbal_hits, code_hits, mmr_drops, gate_drops,
+                                chars_injected);
+}
+
+void xksm_telemetry_record_pteca(xksm *x, uint64_t tok_ingested, uint64_t tok_generated,
+                                 uint64_t embeds_injected, uint64_t embeds_recalled,
+                                 uint64_t bi_hits, uint64_t tri_hits, uint64_t quad_hits,
+                                 uint64_t infini_hits, uint64_t infini_queries,
+                                 uint64_t infini_max_len)
+{
+    if (x && x->art)
+        art_telem_record_pteca(x->art, tok_ingested, tok_generated, embeds_injected,
+                               embeds_recalled, bi_hits, tri_hits, quad_hits, infini_hits,
+                               infini_queries, infini_max_len);
+}
+
+void xksm_telemetry_record_kv_cache(xksm *x, uint64_t prefix_preserved, uint64_t delta_skips)
+{
+    if (x && x->art)
+        art_telem_record_kv_cache(x->art, prefix_preserved, delta_skips);
+}
+
+void xksm_telemetry_record_io(xksm *x, uint64_t bytes_read, uint64_t bytes_written)
+{
+    if (x && x->art)
+        art_telem_record_io(x->art, bytes_read, bytes_written);
+}
+
+void xksm_telemetry_update_md_sync(xksm *x, uint64_t md_files, uint64_t md_bytes,
+                                   uint64_t md_synced, uint64_t md_dirty, int64_t sync_us)
+{
+    if (x && x->art)
+        art_telem_update_md_sync(x->art, md_files, md_bytes, md_synced, md_dirty, sync_us);
+}
+
+void xksm_telemetry_update_build(xksm *x, uint32_t state, uint32_t phase, uint32_t trigger,
+                                 uint64_t done, uint64_t total, int64_t started_us,
+                                 uint64_t last_ms, uint64_t rate_ops_s, uint64_t rate_kib_s)
+{
+    if (x && x->art)
+        art_telem_update_build(x->art, state, phase, trigger, done, total, started_us, last_ms,
+                               rate_ops_s, rate_kib_s);
+}
+
+xksm_status xksm_warm_ram(xksm *x, size_t *loaded_records, size_t *loaded_bytes)
+{
+    if (loaded_records)
+        *loaded_records = 0;
+    if (loaded_bytes)
+        *loaded_bytes = 0;
+    if (!x || !x->art)
+        return XKSM_EINVAL;
+    /* Re-assert L3 8 MiB hot Q4 tail WILLNEED + cold NTA hint */
+    art_set_l3_budget(x->art, art_get_l3_budget(x->art));
+    /* Warm newest memories into Tier-1 256 MiB Host RAM cache up to cache budget */
+    xksm_cache_info ci;
+    xksm_cache_stats(x, &ci);
+    size_t target_bytes = ci.byte_limit ? (ci.byte_limit * 85u) / 100u : (128u << 20);
+    size_t cap = ci.capacity ? ci.capacity : 65536u;
+    if (cap > 65536u)
+        cap = 65536u;
+    xksm_id *ids = NULL;
+    size_t n = 0;
+    xksm_status rc = xksm_memory_ids(x, NULL, 0, cap, &ids, &n);
+    if (rc != XKSM_OK)
+        return rc;
+    size_t loaded = 0, bytes = 0;
+    for (size_t i = 0; i < n; ++i) {
+        xksm_memory m;
+        if (xksm_memory_get(x, ids[i], &m) == XKSM_OK) {
+            bytes += m.text_len;
+            ++loaded;
+            xksm_memory_free(&m);
+        }
+        if ((i & 255u) == 255u) {
+            xksm_cache_stats(x, &ci);
+            if (ci.bytes >= target_bytes)
+                break;
+        }
+    }
+    free(ids);
+    art_telem_record_io(x->art, (uint64_t)bytes, 0ull);
+    if (loaded_records)
+        *loaded_records = loaded;
+    if (loaded_bytes)
+        *loaded_bytes = bytes;
     return XKSM_OK;
 }
 

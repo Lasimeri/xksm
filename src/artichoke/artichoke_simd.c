@@ -352,3 +352,195 @@ void art_dot4_f16_f32(const uint16_t *base, size_t stride_u16, const float *q_f3
     for (size_t r = 0; r < 4; ++r)
         out[r] = art_dot_f16_f32(base + r * stride_u16, q_f32, dim);
 }
+
+/* ---- Orthogonal-Rotated Q4 (64 B/vec) + 1-Bit Binary (16 B/vec) for D=128 ---- */
+static uint64_t rwht_splitmix64(uint64_t *s)
+{
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+static float g_rwht_s1[128];
+static float g_rwht_s2[128];
+static int g_rwht_ready = 0;
+
+static void rwht_ensure_init(void)
+{
+    if (__builtin_expect(g_rwht_ready, 1))
+        return;
+    uint64_t s = 20260404ull + 128ull;
+    for (int i = 0; i < 128; ++i) {
+        g_rwht_s1[i] = (rwht_splitmix64(&s) & 1ull) ? 1.0f : -1.0f;
+        g_rwht_s2[i] = (rwht_splitmix64(&s) & 1ull) ? 1.0f : -1.0f;
+    }
+    __atomic_store_n(&g_rwht_ready, 1, __ATOMIC_RELEASE);
+}
+
+static void fwht_128_inplace(float x[128])
+{
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                float u = x[i + j];
+                float v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+        }
+    }
+}
+
+void art_rot_rwht_128(const float in[128], float out[128])
+{
+    if (!__atomic_load_n(&g_rwht_ready, __ATOMIC_ACQUIRE))
+        rwht_ensure_init();
+    for (int i = 0; i < 128; ++i)
+        out[i] = in[i] * g_rwht_s1[i];
+    fwht_128_inplace(out);
+    const float inv = 1.0f / 128.0f;
+    for (int i = 0; i < 128; ++i)
+        out[i] *= g_rwht_s2[i] * inv;
+    fwht_128_inplace(out);
+}
+
+void art_quant_encode_128(const float v_unit[128], uint64_t out_bin[2], uint8_t out_q4[64],
+                          float *out_invn)
+{
+    float rot[128];
+    art_rot_rwht_128(v_unit, rot);
+
+    uint64_t w0 = 0, w1 = 0;
+    float amax = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        if (rot[i] >= 0.0f)
+            w0 |= (1ull << (unsigned)i);
+        float a = fabsf(rot[i]);
+        if (a > amax)
+            amax = a;
+    }
+    for (int i = 0; i < 64; ++i) {
+        if (rot[64 + i] >= 0.0f)
+            w1 |= (1ull << (unsigned)i);
+        float a = fabsf(rot[64 + i]);
+        if (a > amax)
+            amax = a;
+    }
+    out_bin[0] = w0;
+    out_bin[1] = w1;
+
+    /* Gaussian-optimal clipped symmetric mid-riser levels {-7.5..+7.5} (kvhawk clip_sigma=3.2) */
+    const float clip = 3.2f / 11.3137085f; /* 3.2 / sqrt(128) */
+    float bound = amax < clip ? amax : clip;
+    float scale = bound / 7.5f;
+    if (scale < 1e-6f)
+        scale = 1e-6f;
+    float invs = 1.0f / scale;
+    int32_t cn2 = 0;
+    for (int j = 0; j < 64; ++j) {
+        long lo = lrintf(rot[2 * j] * invs + 7.5f);
+        long hi = lrintf(rot[2 * j + 1] * invs + 7.5f);
+        if (lo < 0)
+            lo = 0;
+        else if (lo > 15)
+            lo = 15;
+        if (hi < 0)
+            hi = 0;
+        else if (hi > 15)
+            hi = 15;
+        out_q4[j] = (uint8_t)((unsigned)lo | ((unsigned)hi << 4));
+        int32_t clo = (int32_t)(2 * lo - 15);
+        int32_t chi = (int32_t)(2 * hi - 15);
+        cn2 += clo * clo + chi * chi;
+    }
+    *out_invn = cn2 > 0 ? (1.0f / sqrtf((float)cn2)) : 0.0f;
+}
+
+void art_quant_prep_query_128(const float q_unit[128], uint64_t q_bin[2], int8_t qe[64],
+                              int8_t qo[64], int32_t *q_bias)
+{
+    float rot[128];
+    art_rot_rwht_128(q_unit, rot);
+
+    uint64_t w0 = 0, w1 = 0;
+    float qmax = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        if (rot[i] >= 0.0f)
+            w0 |= (1ull << (unsigned)i);
+        float a = fabsf(rot[i]);
+        if (a > qmax)
+            qmax = a;
+    }
+    for (int i = 0; i < 64; ++i) {
+        if (rot[64 + i] >= 0.0f)
+            w1 |= (1ull << (unsigned)i);
+        float a = fabsf(rot[64 + i]);
+        if (a > qmax)
+            qmax = a;
+    }
+    q_bin[0] = w0;
+    q_bin[1] = w1;
+
+    float inv = qmax > 1e-12f ? (127.0f / qmax) : 0.0f;
+    int32_t qsum = 0;
+    for (int j = 0; j < 64; ++j) {
+        long e = lrintf(rot[2 * j] * inv);
+        long o = lrintf(rot[2 * j + 1] * inv);
+        if (e < -127)
+            e = -127;
+        else if (e > 127)
+            e = 127;
+        if (o < -127)
+            o = -127;
+        else if (o > 127)
+            o = 127;
+        qe[j] = (int8_t)e;
+        qo[j] = (int8_t)o;
+        qsum += (int32_t)e + (int32_t)o;
+    }
+    *q_bias = 15 * qsum;
+}
+
+#if ART_X86_64
+__attribute__((target("avx2")))
+static int32_t art_dot_q4_128_avx2(const uint8_t row[64], const int8_t qe[64], const int8_t qo[64],
+                                   int32_t q_bias)
+{
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    __m256i b0 = _mm256_loadu_si256((const __m256i *)row);
+    __m256i b1 = _mm256_loadu_si256((const __m256i *)(row + 32));
+    __m256i lo0 = _mm256_and_si256(b0, m0f);
+    __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(b0, 4), m0f);
+    __m256i lo1 = _mm256_and_si256(b1, m0f);
+    __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(b1, 4), m0f);
+
+    __m256i p0 = _mm256_maddubs_epi16(lo0, _mm256_loadu_si256((const __m256i *)qe));
+    __m256i p1 = _mm256_maddubs_epi16(lo1, _mm256_loadu_si256((const __m256i *)(qe + 32)));
+    __m256i p2 = _mm256_maddubs_epi16(hi0, _mm256_loadu_si256((const __m256i *)qo));
+    __m256i p3 = _mm256_maddubs_epi16(hi1, _mm256_loadu_si256((const __m256i *)(qo + 32)));
+
+    __m256i s16 = _mm256_add_epi16(_mm256_add_epi16(p0, p1), _mm256_add_epi16(p2, p3));
+    __m256i s32 = _mm256_madd_epi16(s16, _mm256_set1_epi16(1));
+    __m128i r = _mm_add_epi32(_mm256_castsi256_si128(s32), _mm256_extracti128_si256(s32, 1));
+    r = _mm_hadd_epi32(r, r);
+    r = _mm_hadd_epi32(r, r);
+    return 2 * _mm_cvtsi128_si32(r) - q_bias;
+}
+#endif
+
+int32_t art_dot_q4_128_raw(const uint8_t row[64], const int8_t qe[64], const int8_t qo[64],
+                           int32_t q_bias)
+{
+#if ART_X86_64
+    if (art_simd_detect() == ART_SIMD_AVX2_FMA_F16C)
+        return art_dot_q4_128_avx2(row, qe, qo, q_bias);
+#endif
+    int32_t acc = 0;
+    for (int j = 0; j < 64; ++j) {
+        int32_t lo = (int32_t)(row[j] & 0x0fu);
+        int32_t hi = (int32_t)(row[j] >> 4);
+        acc += lo * (int32_t)qe[j] + hi * (int32_t)qo[j];
+    }
+    return 2 * acc - q_bias;
+}

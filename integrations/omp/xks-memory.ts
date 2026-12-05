@@ -42,8 +42,10 @@ import { basename } from "node:path";
 
 const HARNESS = "omp";
 const HOOK_TIMEOUT_MS = 20000;
-const TOOL_SIGNAL_LIMIT = 500;
-const TOOL_INPUT_LIMIT = 400;
+const PRE_TOOL_TIMEOUT_MS = 4000;
+const TOOL_SIGNAL_LIMIT = 600;
+const TOOL_INPUT_LIMIT = 450;
+const TURN_CTX_LIMIT = 900;
 const STAMPED_XKSM_BIN = "";
 const SKIP_TOOL_RECALL = new Set([
   "todo",
@@ -55,6 +57,56 @@ const SKIP_TOOL_RECALL = new Set([
   "checkpoint",
   "rewind",
 ]);
+
+function stripInjectedRefs(s: string): string {
+  if (!s) return "";
+  return s
+    .replace(/<xks-memory-reference[\s\S]*?<\/xks-memory-reference>/g, " ")
+    .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractRecentContext(messages: any, maxChars = TURN_CTX_LIMIT): {
+  prompt: string;
+  turnCtx: string;
+  tailSig: string;
+} {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { prompt: "", turnCtx: "", tailSig: "" };
+  }
+  let latestPrompt = "";
+  const parts: string[] = [];
+  let tailSig = "";
+  for (let i = messages.length - 1; i >= 0 && parts.length < 4; --i) {
+    const m = messages[i];
+    if (!m || typeof m !== "object") continue;
+    if (m.customType === "xks-memory") continue;
+    const role = typeof m.role === "string" ? m.role : "";
+    let body = "";
+    if (typeof m.content === "string") {
+      body = stripInjectedRefs(m.content);
+    } else if (Array.isArray(m.content)) {
+      const segs: string[] = [];
+      for (const b of m.content) {
+        if (!b || typeof b !== "object") continue;
+        if (b.type === "text" && typeof b.text === "string") {
+          const t = stripInjectedRefs(b.text);
+          if (t) segs.push(t);
+        } else if (b.type === "toolCall" && typeof b.name === "string") {
+          segs.push(`${b.name} ${renderArgs(b.arguments, "", 200)}`.trim());
+        }
+      }
+      body = segs.join(" ").trim();
+    }
+    if (!body) continue;
+    if (!tailSig) tailSig = `${i}:${role}:${body.slice(0, 96)}`;
+    if (role === "user" && !latestPrompt) latestPrompt = boundText(body, 500);
+    parts.push(boundText(body, 320));
+  }
+  const turnCtx = boundText(parts.join(" | "), maxChars);
+  return { prompt: latestPrompt, turnCtx, tailSig };
+}
 
 function xksmBinary(): string | null {
   const candidates = [process.env.XKSM_BIN, STAMPED_XKSM_BIN, `${homedir()}/.local/bin/xksm`];
@@ -94,17 +146,17 @@ function store(role: string, session: string, cwd: string | undefined, text: str
 }
 
 /** invoke `xksm hook --harness omp` synchronously and extract hookSpecificOutput.additionalContext */
-function callHookSync(payload: Record<string, unknown>): string {
+function callHookSync(payload: Record<string, unknown>, timeoutMs = HOOK_TIMEOUT_MS): string {
   if (!BIN) return "";
-  const r = spawnSync(BIN, ["hook", "--harness", HARNESS], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    timeout: HOOK_TIMEOUT_MS,
-  });
-  if (r.status !== 0 || !r.stdout) return "";
-  const raw = r.stdout.trim();
-  if (!raw) return "";
   try {
+    const r = spawnSync(BIN, ["hook", "--harness", HARNESS], {
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: timeoutMs,
+    });
+    if (r.status !== 0 || !r.stdout) return "";
+    const raw = r.stdout.trim();
+    if (!raw) return "";
     const parsed = JSON.parse(raw);
     const ctx = parsed?.hookSpecificOutput?.additionalContext;
     return typeof ctx === "string" ? ctx.trim() : "";
@@ -154,33 +206,41 @@ export default function xksMemory(pi: any) {
 
   /** one-shot post-compaction restore summaries keyed by session id */
   const compactRestore = new Map<string, string>();
-  /** at most one tool_result recall injection per assistant step per session */
-  const turnInjected = new Set<string>();
+  /** remember the latest turn tail already handled by before_agent_start/tool_result/context */
+  const lastInjectedTail = new Map<string, string>();
+  /** cache last user prompt & assistant step per session for coherent mid-turn queries */
+  const sessionPrompt = new Map<string, string>();
+  const sessionRecent = new Map<string, string>();
 
   pi.on("before_agent_start", (event: any, ctx: any) => {
     const prompt: string = typeof event?.prompt === "string" ? event.prompt : "";
     const cwd: string = typeof ctx?.cwd === "string" ? ctx.cwd : "";
     const session = sessionId(ctx);
     compactRestore.delete(session);
-    turnInjected.delete(session);
+    const cleanPrompt = stripInjectedRefs(prompt);
+    if (cleanPrompt) sessionPrompt.set(session, boundText(cleanPrompt, 600));
+    const recentCtx = sessionRecent.get(session) || "";
     let context = "";
     let kind = "prompt";
-    if (prompt.trim()) {
+    if (cleanPrompt) {
       context = callHookSync({
         hook_event_name: "UserPromptSubmit",
         session_id: session,
         cwd,
-        prompt,
+        prompt: cleanPrompt,
+        turn_context: recentCtx,
       });
+      lastInjectedTail.set(session, `prompt:${cleanPrompt.slice(0, 96)}`);
     } else if (event?.reason === "revive" && cwd) {
       kind = "revive";
       context = callHookSync({
-        hook_event_name: "PostToolUse",
+        hook_event_name: "PreTurn",
         session_id: session,
         cwd,
+        prompt: sessionPrompt.get(session) || basename(cwd) || cwd,
         tool_name: "revive",
         tool_input: `cwd: ${cwd}`,
-        tool_response: basename(cwd) || cwd,
+        turn_context: recentCtx,
       });
     }
     if (!context) return;
@@ -190,34 +250,68 @@ export default function xksMemory(pi: any) {
         content: context,
         display: false,
         attribution: "agent",
-        details: { harness: HARNESS, session, kind },
+        details: { harness: HARNESS, session, kind, kvCacheSafe: true, mode: "append-only-delta" },
       },
     };
+  });
+
+  /** Pre-tool-invocation hook: fires right BEFORE every omp tool execution (`emitToolCall`).
+   * Queries Artichoke DB + F16 n-grams (never plaintext .md) and returns `{ additionalContext }`
+   * without ever blocking tool execution on error or timeout. */
+  pi.on("tool_call", (event: any, ctx: any) => {
+    try {
+      const session = sessionId(ctx);
+      const toolName = typeof event?.toolName === "string" ? event.toolName : "";
+      if (!toolName || SKIP_TOOL_RECALL.has(toolName)) return;
+      const inpPath = typeof event?.input?.path === "string" ? event.input.path : "";
+      if (inpPath.startsWith("xd://mcp__")) return;
+      const toolInput = boundText(renderArgs(event?.input, "", TOOL_INPUT_LIMIT), TOOL_INPUT_LIMIT);
+      if (!toolInput) return;
+      const sig = `pretool:${toolName}:${toolInput.slice(0, 80)}`;
+      if (lastInjectedTail.get(session) === sig) return;
+      const context = callHookSync(
+        {
+          hook_event_name: "PreToolUse",
+          session_id: session,
+          cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+          prompt: sessionPrompt.get(session) || "",
+          tool_name: toolName,
+          tool_input: toolInput,
+          turn_context: sessionRecent.get(session) || "",
+        },
+        PRE_TOOL_TIMEOUT_MS,
+      );
+      lastInjectedTail.set(session, sig);
+      if (!context) return;
+      return { additionalContext: context };
+    } catch {
+      return;
+    }
   });
 
   pi.on("tool_result", (event: any, ctx: any) => {
     const session = sessionId(ctx);
     compactRestore.delete(session);
-    if (event?.isError) return;
-    if (turnInjected.has(session)) return;
     const toolName = typeof event?.toolName === "string" ? event.toolName : "";
     if (!toolName || SKIP_TOOL_RECALL.has(toolName)) return;
     const inpPath = typeof event?.input?.path === "string" ? event.input.path : "";
     if (inpPath.startsWith("xd://mcp__")) return;
     const toolInput = boundText(renderArgs(event?.input, "", TOOL_INPUT_LIMIT), TOOL_INPUT_LIMIT);
-    const rawResp = textOf(event?.content);
-    const toolResp = boundText(rawResp, TOOL_SIGNAL_LIMIT);
+    const rawResp = stripInjectedRefs(textOf(event?.content));
+    const toolResp = boundText((event?.isError ? "[error] " : "") + rawResp, TOOL_SIGNAL_LIMIT);
     if (!toolInput && !toolResp) return;
     const context = callHookSync({
       hook_event_name: "PostToolUse",
       session_id: session,
       cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+      prompt: sessionPrompt.get(session) || "",
       tool_name: toolName,
       tool_input: toolInput,
       tool_response: toolResp,
+      turn_context: sessionRecent.get(session) || "",
     });
+    lastInjectedTail.set(session, `tool:${toolName}:${toolResp.slice(0, 80)}`);
     if (!context) return;
-    turnInjected.add(session);
     return { additionalContext: context };
   });
 
@@ -230,25 +324,55 @@ export default function xksMemory(pi: any) {
     });
     const summary =
       typeof event?.compactionEntry?.summary === "string"
-        ? boundText(event.compactionEntry.summary, TOOL_SIGNAL_LIMIT)
+        ? boundText(stripInjectedRefs(event.compactionEntry.summary), TOOL_SIGNAL_LIMIT)
         : "";
     compactRestore.set(session, summary);
+    lastInjectedTail.delete(session);
   });
 
+  /** Fires right before EVERY model call in omp: guarantees every agentic turn receives dynamic,
+   * contextually coherent recall grounded in the turn + recent conversation context. */
   pi.on("context", (event: any, ctx: any) => {
-    if (compactRestore.size === 0) return;
+    if (!Array.isArray(event?.messages) || event.messages.length === 0) return;
     const session = sessionId(ctx);
-    if (!compactRestore.has(session)) return;
-    const summary = compactRestore.get(session) || "";
-    compactRestore.delete(session);
+    const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : "";
+    const lastMsg = event.messages[event.messages.length - 1];
+    /* If an xks-memory message was just injected at the very tail of this turn, do not duplicate. */
+    if (lastMsg && lastMsg.customType === "xks-memory") return;
+
+    const extracted = extractRecentContext(event.messages, TURN_CTX_LIMIT);
+    if (extracted.prompt) sessionPrompt.set(session, extracted.prompt);
+    if (extracted.turnCtx) sessionRecent.set(session, extracted.turnCtx);
+
+    const hasCompact = compactRestore.has(session);
+    const summary = hasCompact ? compactRestore.get(session) || "" : "";
+    if (hasCompact) compactRestore.delete(session);
+
+    const sig = hasCompact ? `compact:${summary.slice(0, 64)}` : extracted.tailSig;
+    if (!sig || (!hasCompact && lastInjectedTail.get(session) === sig)) return;
+    /* Also avoid double-firing immediately after tool_result already attached additionalContext */
+    if (
+      !hasCompact &&
+      lastMsg?.role === "toolResult" &&
+      (lastInjectedTail.get(session) || "").startsWith("tool:")
+    ) {
+      lastInjectedTail.set(session, sig);
+      return;
+    }
+
     const context = callHookSync({
-      hook_event_name: "PostToolUse",
+      hook_event_name: "PreTurn",
       session_id: session,
-      cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
-      tool_name: "compaction",
-      tool_response: summary,
+      cwd,
+      prompt: extracted.prompt || sessionPrompt.get(session) || "",
+      tool_name: hasCompact ? "compaction" : "",
+      tool_response: hasCompact ? summary : "",
+      turn_context: extracted.turnCtx,
     });
-    if (!context || !Array.isArray(event?.messages)) return;
+    lastInjectedTail.set(session, sig);
+    if (!context) return;
+    /* Append-only delta at message tail ONLY: never mutate, filter, or rewrite any earlier
+     * message in event.messages[0..N-1] so cloud/harness KV prefix caches hit 100%. */
     return {
       messages: [
         ...event.messages,
@@ -258,7 +382,13 @@ export default function xksMemory(pi: any) {
           content: context,
           display: false,
           attribution: "agent",
-          details: { harness: HARNESS, session, kind: "post-compact" },
+          details: {
+            harness: HARNESS,
+            session,
+            kind: hasCompact ? "post-compact" : "pre-turn",
+            kvCacheSafe: true,
+            mode: "append-only-delta",
+          },
           timestamp: Date.now(),
         },
       ],
@@ -269,19 +399,56 @@ export default function xksMemory(pi: any) {
     const m = event?.message;
     if (!m || typeof m !== "object") return;
     const session = sessionId(ctx);
+    const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : "";
     const ms = typeof m.timestamp === "number" ? m.timestamp : Date.now();
     if (m.role === "assistant" && Array.isArray(m.content)) {
-      turnInjected.delete(session);
+      const segs: string[] = [];
+      const genParts: string[] = [];
       for (const b of m.content) {
-        if (b?.type === "text" && b.text) store("assistant", session, ctx?.cwd, b.text, ms);
-        else if (b?.type === "toolCall" && b.name)
-          store("tool_use", session, ctx?.cwd, `tool call: ${b.name}\n${renderArgs(b.arguments)}`, ms);
+        if (b?.type === "text" && b.text) {
+          store("assistant", session, cwd, b.text, ms);
+          const clean = stripInjectedRefs(b.text);
+          if (clean) {
+            segs.push(boundText(clean, 300));
+            genParts.push(boundText(clean, 800));
+          }
+        } else if (b?.type === "thinking" && b.thinking) {
+          store("thinking", session, cwd, b.thinking, ms);
+          const clean = stripInjectedRefs(b.thinking);
+          if (clean) genParts.push(boundText(clean, 600));
+        } else if (b?.type === "toolCall" && b.name) {
+          store("tool_use", session, cwd, `tool call: ${b.name}\n${renderArgs(b.arguments)}`, ms);
+          segs.push(`${b.name} ${renderArgs(b.arguments, "", 160)}`.trim());
+        }
+      }
+      if (segs.length) sessionRecent.set(session, boundText(segs.join(" | "), TURN_CTX_LIMIT));
+      /* Generation-stage PTECA per-token n-gram extraction & forward-looking cue refresh */
+      if (genParts.length) {
+        callHookAsync({
+          hook_event_name: "PostGen",
+          session_id: session,
+          cwd,
+          generated_text: boundText(genParts.join("\n"), 1600),
+        });
       }
     } else if (m.role === "toolResult") {
       const t = textOf(m.content);
-      if (t) store("tool_result", session, ctx?.cwd, (m.isError ? "[error] " : "") + t, ms);
+      if (t) store("tool_result", session, cwd, (m.isError ? "[error] " : "") + t, ms);
     }
     /* user messages: stored at before_agent_start via `xksm hook --harness omp` */
+  });
+
+  pi.on("turn_end", (event: any, ctx: any) => {
+    const session = sessionId(ctx);
+    const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : "";
+    const txt = stripInjectedRefs(textOf(event?.message?.content));
+    if (!txt) return;
+    callHookAsync({
+      hook_event_name: "PostGen",
+      session_id: session,
+      cwd,
+      generated_text: boundText(txt, 1400),
+    });
   });
 
   pi.on("agent_end", (_event: any, ctx: any) => {

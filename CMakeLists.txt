@@ -64,6 +64,7 @@ add_library(xksm
   src/artichoke/artichoke_simd.c
   src/artichoke/artichoke_store.c
   src/artichoke/artichoke_lex.c
+  src/artichoke/artichoke_infini.c
   src/core/xksm.c
   src/core/config.c
   src/core/kv.c
@@ -85,6 +86,7 @@ add_library(xksm
   src/retrieval/lexical.c
   src/vector/store.c
   src/retrieval/hybrid.c
+  src/retrieval/ngram_recall.c
   src/semantic/linalg.c
   src/semantic/sparse.c
   src/semantic/rsvd.c
@@ -148,6 +150,29 @@ add_executable(test_scheduler tests/test_scheduler.c)
 target_link_libraries(test_scheduler PRIVATE xksm)
 target_compile_options(test_scheduler PRIVATE ${XKSM_WARN})
 add_test(NAME scheduler COMMAND test_scheduler ${CMAKE_CURRENT_BINARY_DIR}/test_scheduler.art)
+
+add_executable(test_vec_quant tests/test_vec_quant.c)
+target_link_libraries(test_vec_quant PRIVATE xksm m)
+target_include_directories(test_vec_quant PRIVATE src/core src/artichoke)
+target_compile_options(test_vec_quant PRIVATE ${XKSM_WARN})
+add_test(NAME vec_quant COMMAND test_vec_quant ${CMAKE_CURRENT_BINARY_DIR}/test_vec_quant.art)
+
+add_executable(test_ngrams tests/test_ngrams.c)
+target_link_libraries(test_ngrams PRIVATE xksm m)
+target_include_directories(test_ngrams PRIVATE src/core src/artichoke)
+target_compile_options(test_ngrams PRIVATE ${XKSM_WARN})
+add_test(NAME ngrams COMMAND test_ngrams ${CMAKE_CURRENT_BINARY_DIR}/test_ngrams.art)
+
+add_executable(test_md_coherence tests/test_md_coherence.c)
+target_link_libraries(test_md_coherence PRIVATE xksm m)
+target_compile_options(test_md_coherence PRIVATE ${XKSM_WARN})
+add_test(NAME md_coherence COMMAND test_md_coherence $<TARGET_FILE:xksm_cli> ${CMAKE_CURRENT_BINARY_DIR}/test_md_coherence.work)
+
+add_executable(test_pteca tests/test_pteca.c)
+target_link_libraries(test_pteca PRIVATE xksm m)
+target_include_directories(test_pteca PRIVATE src/core src/artichoke)
+target_compile_options(test_pteca PRIVATE ${XKSM_WARN})
+add_test(NAME pteca COMMAND test_pteca $<TARGET_FILE:xksm_cli> ${CMAKE_CURRENT_BINARY_DIR}/test_pteca.work)
 
 add_executable(bench_sha256 benchmarks/bench_sha256.c)
 target_include_directories(bench_sha256 PRIVATE src/core)

@@ -180,6 +180,9 @@ size_t art_vec_count(art_db *db);
 xksm_status art_vec_put_f32(art_db *db, int64_t mem_id, const float *vec, size_t dim);
 xksm_status art_vec_get_f32(art_db *db, int64_t mem_id, float *out, size_t dim);
 uint64_t art_vec_epoch(const art_db *db);
+/* Rebuild orthogonal-rotated Q4 (64 B/vec) + 1-bit binary (16 B/vec) slabs from vectors.f16 */
+xksm_status art_vec_rebuild_quant(art_db *db);
+int art_vec_has_quant(art_db *db);
 
 /* Parallel AVX2+FMA3+F16C / SSE3+F16C / SSE3 / scalar F16 cosine scan directly over mmap slab */
 typedef struct art_vec_filter {
@@ -219,6 +222,93 @@ int art_vocab_get_by_id(art_db *db, uint32_t id, const char **word_out, uint64_t
 size_t art_vocab_size(art_db *db);
 size_t art_vocab_built_memories(art_db *db);
 size_t art_vocab_dim(art_db *db);
+
+/* Zero-copy F16 character subword n-gram embedding table (ngrams.f16; RAM or Disk, always F16) */
+uint32_t art_ngram_bucket(const char *s, size_t len, uint32_t mask);
+xksm_status art_ngrams_write(art_db *db, uint32_t dim, uint32_t nbuckets, uint32_t min_n,
+                             uint32_t max_n, uint64_t trained_words, uint64_t active_buckets,
+                             uint64_t total_ngram_tokens, const float *vecs);
+int art_ngrams_has(art_db *db, uint32_t *dim_out, uint32_t *nbuckets_out, uint32_t *min_n_out,
+                   uint32_t *max_n_out);
+int art_ngrams_embed_word(art_db *db, const char *word, size_t wlen, float *out, size_t dim);
+xksm_status art_ngrams_set_ram(art_db *db, int in_ram);
+int art_ngrams_in_ram(const art_db *db);
+size_t art_ngrams_ram_bytes(const art_db *db);
+
+/* Multi-order IEEE-754 F16 word n-gram embeddings (mgrams.f16: bigrams/trigrams/quadgrams) */
+typedef struct art_mgram_item {
+    uint64_t key_hash;
+    uint64_t key_sig;
+    uint32_t count;
+    uint8_t order;   /* 2 = bigram, 3 = trigram, 4 = quadgram */
+    uint8_t flags;
+    uint16_t pad;
+} art_mgram_item;
+
+void art_mgram_hash_tokens(uint8_t order, const char *const *toks, const size_t *lens,
+                           uint64_t *h1_out, uint64_t *h2_out);
+xksm_status art_mgrams_write(art_db *db, uint32_t dim, const art_mgram_item *items, size_t n_items,
+                             const float *vecs);
+int art_mgrams_lookup(art_db *db, uint8_t order, const char *const *toks, const size_t *lens,
+                      uint32_t *count_out, float *vec_out, size_t dim);
+int art_mgrams_has(art_db *db, uint32_t *dim_out, uint64_t *bi_out, uint64_t *tri_out,
+                   uint64_t *quad_out);
+
+/* Dynamic variable-length Infini-gram suffix array index (infini.idx) */
+#define ART_INFINI_MAX_LEN 32u
+#define ART_INFINI_MAX_DOCS 32u
+
+typedef struct art_infini_hit {
+    uint32_t matched_len;                    /* longest k_i matched (0..32) */
+    uint32_t occurrences;                    /* exact corpus occurrences of matched suffix */
+    uint32_t bi_occ;                         /* exact occurrences for k = 2 */
+    uint32_t tri_occ;                        /* exact occurrences for k = 3 */
+    uint32_t quad_occ;                       /* exact occurrences for k = 4 */
+    uint32_t n_docs;                         /* distinct memory IDs returned for longest match */
+    int64_t doc_ids[ART_INFINI_MAX_DOCS];
+    int64_t doc_ts[ART_INFINI_MAX_DOCS];
+    uint32_t bi_n_docs;
+    int64_t bi_doc_ids[16];
+    uint32_t tri_n_docs;
+    int64_t tri_doc_ids[16];
+    uint32_t quad_n_docs;
+    int64_t quad_doc_ids[16];
+} art_infini_hit;
+
+uint32_t art_infini_tok_id(const char *tok, size_t len);
+xksm_status art_infini_build(art_db *db);
+int art_infini_has(art_db *db, uint64_t *n_tokens_out, uint64_t *n_docs_out);
+int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
+                     uint32_t max_order, art_infini_hit *out);
+
+/* Strict L3 hot-buffer ceiling (default 8 MiB) */
+size_t art_set_l3_budget(art_db *db, size_t bytes);
+size_t art_get_l3_budget(const art_db *db);
+
+/* Real-time cross-process telemetry & hook injection ring (telemetry.bin) */
+void art_telem_record_embed(art_db *db, uint64_t word_hits, uint64_t oov_hits,
+                            uint64_t bigram_hits, uint64_t tokens, uint64_t embed_us);
+void art_telem_record_scan(art_db *db, uint32_t scan_mode, uint64_t slots_scanned,
+                           uint64_t rescores, uint64_t bytes_scanned, uint64_t scan_us);
+void art_telem_record_io(art_db *db, uint64_t bytes_read, uint64_t bytes_written);
+void art_telem_record_recall(art_db *db, uint64_t recall_us, uint64_t verbal_hits,
+                             uint64_t code_hits, uint64_t mmr_drops, uint64_t gate_drops,
+                             uint64_t chars_injected);
+void art_telem_record_pteca(art_db *db, uint64_t tok_ingested, uint64_t tok_generated,
+                            uint64_t embeds_injected, uint64_t embeds_recalled,
+                            uint64_t bi_hits, uint64_t tri_hits, uint64_t quad_hits,
+                            uint64_t infini_hits, uint64_t infini_queries,
+                            uint64_t infini_max_len);
+void art_telem_record_kv_cache(art_db *db, uint64_t prefix_preserved, uint64_t delta_skips);
+void art_telem_update_md_sync(art_db *db, uint64_t md_files, uint64_t md_bytes,
+                              uint64_t md_synced, uint64_t md_dirty, int64_t sync_us);
+void art_telem_update_build(art_db *db, uint32_t state, uint32_t phase, uint32_t trigger,
+                            uint64_t done, uint64_t total, int64_t started_us,
+                            uint64_t last_ms, uint64_t rate_ops_s, uint64_t rate_kib_s);
+xksm_status art_telem_record_hook(art_db *db, const xksm_hook_event *ev);
+xksm_status art_telem_read_hooks(art_db *db, xksm_hook_event *out, size_t cap, size_t *count_out);
+void art_telem_snapshot(art_db *db, uint64_t ram_limit_bytes, uint64_t ram_cache_bytes,
+                        xksm_telemetry *out);
 
 /* Sessions, KV, Event Log */
 xksm_status art_session_put(art_db *db, const char *harness, const char *id, const char *cwd,

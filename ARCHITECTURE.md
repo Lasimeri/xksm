@@ -52,11 +52,15 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
 | `meta_hot.idx` | 64-byte exact cache-line hot record (`id`, `ns_id`, `category`, `state`, `pinned`, `has_vec`, `text_off`, `text_len`, `importance`, timestamps, `source_id`) | Sequential cache-friendly filtering and scan metadata (`6.05 MiB` for 96,910 memories) |
 | `meta_ext.idx` | 16-byte cold source byte-range array (`source_off`, `source_len`) | Keeps cold provenance ranges off the hot cache line |
 | `hashes.idx` | 96-byte cryptographic digest array (`SHA-256[32] \|\| SHA3-512[64]`) | Per-memory dual cryptographic integrity verification |
-| `vectors.f16`, `vec_<id>.f16` | 64-byte cache-line-aligned dense IEEE-754 F16 slabs | L3-resident dense vector slabs (`24.22 MiB` for 96,893 x 128-dim vectors) scanned directly via 4-tier F16 VEX SIMD |
-| `text.slab` | Append-only UTF-8 memory text arena | Stores memory payloads; physical zero-overwrite secure-delete on `forget`/`delete` |
-| `sources.idx`, `sources.slab`, `source_meta.slab` | Immutable source evidence index, bodies, and metadata | Original imported documents and turn transcripts never overwritten |
-| `vocab.f16` | Zero-copy `mmap` open-addressed F16 semantic vocabulary hash table + PC1 + SIF parameters | Instant query embedding and incremental fold-in with zero SQL deserialization |
+| `vectors.f16`, `vec_<id>.f16` | 64-byte cache-line-aligned dense IEEE-754 F16 slabs | Canonical dense vector storage; scanned directly via 4-tier F16 VEX SIMD whenever F16 outperforms Q4 (`< 8,192` slots, non-AVX2, `dim != 128`, `limit > 512`) and always used for exact top-K final rescoring |
+| `vectors.q4`, `vectors.q4n`, `vectors.bin` | 64 B/vec orthogonal-rotated Q4 + 4 B/vec inv-norm + 16 B/vec 1-bit sign codes (model 0, `D = 128`) | 2-round RWHT orthogonal rotation (`0 B` matrix RAM) + AVX2 `vpmaddubsw` Q4 pre-filter (`1.90x` speedup on 8T at `1.0000` Recall@10); hot tail strictly bounded to `l3_buffer_mb` (`8 MiB`) while cold overflow streams with `_MM_HINT_NTA` |
+| `text.slab` | Append-only UTF-8 memory text arena (unlimited on-disk growth) | Stores memory payloads; physical zero-overwrite secure-delete on `forget`/`delete` |
+| `sources.idx`, `sources.slab`, `source_meta.slab` | Immutable source evidence index, bodies, and metadata (unlimited on-disk) | Original imported documents and turn transcripts never overwritten |
+| `vocab.f16` | Zero-copy `mmap` open-addressed F16 semantic vocabulary hash table + PC1 + SIF parameters | Stores both unigrams and up to `32,768` PPMI+rSVD word bigrams (`w1\x1fw2`) for instant bit-identical warm/cold embedding |
+| `ngrams.f16` | Zero-copy `mmap` / optional pinned Host RAM IEEE-754 F16 character `3..5`-gram subword table (`ARTNGR01`, `32,768` buckets x `128` F16 = `8.00 MiB`) | Trained via 6-epoch SGD against real rSVD word vectors; always kept in IEEE-754 F16 (never Q4); configurable `ngram_residency = ram \| disk`; enhances in-vocab content words and rescues OOV compounds |
 | `lex.inv` | Native on-disk Okapi BM25 inverted index (`unicode61`+`_`, sorted dictionary, delta-varint `(slot, tf)` postings, binary-searched `term*`, live delta tail) | O(1) instant inserts, `MATCH_ANY`/`MATCH_ALL`/`MATCH_RAW` (`AND`/`OR`/`NOT`/phrases/parens), 16-token `[bracket]` snippets (`1.022 ms/query`, `5.7x` faster than FTS5) |
+| `lineage.idx` | Optional 32 B/slot temporal validity & lineage slab (Phase 7) | Point-in-time `--as-of` validity (`valid_from_us`, `valid_until_us`), `superseded_by`, and `consolidated_to` chains |
+| `telemetry.bin` | Lock-free cross-process `mmap` shared telemetry page (`4 KiB` atomic counters + `64 x 2 KiB` hook injection ring) | Streams real-time L3/RAM/Disk, Q4/Bin/F16 scan, F16 n-gram hit counts, latency sparklines, and verbatim hook injection payloads to `xksm-tui` Tab `4 Engine` and Tab `9 Hooks` |
 | `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log` | Auxiliary structured tables & append-only log | Namespaces, vector model registry, harness sessions, key-value state, audit events |
 | `lock` | Advisory `flock` lock file | Writer serialization; readers run lock-free via MVCC superblocks |
 
@@ -76,7 +80,7 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
 | `src/core/kv.c`, `src/core/session.c`, `src/core/mirror.c`, `src/core/verify.c` | kv state, session registry, Markdown session mirrors, full `SHA-256` + `SHA3-512` verification | `test_agents`, `tests/cli_harness.sh` |
 | `src/core/backup.c` | single-file `.art` (`ARTARC01` + `SHA3-512` trailer) atomic snapshots, CNSA 2.0 encryption, `-keys` GitHub escrow, `xksm_merge_from`, encrypted disk exports, scheduled backups | `test_backup`, `tests/cli_harness.sh` |
 | `src/memory/memory.c`, `src/storage/schema.c` | memory CRUD, batch add, physical zero-overwrite delete, store format versioning | `test_memory`, `test_schema` |
-| `src/cache/cache.c` | Tier-1 RAM record cache, 5 to 50 % of records, CLOCK eviction | `test_cache` |
+| `src/cache/cache.c` | Tier-1 Host RAM record cache (`256 MiB` default ceiling via `cache_mb`, 5 to 50 % capacity, CLOCK eviction) | `test_cache` |
 | `src/ingest/import.c`, `src/ingest/structured.c` | explicit text, Markdown, JSON, JSONL, CSV import, chunking, provenance | `test_import`, `test_structured` |
 | `src/vector/kernels.c`, `search.c`, `store.c`, `backend.c` | parallel F16 VEX / f32 vector search, backend interface, `xksm_simd_name()` | `test_vector`, `test_search`, `test_vecstore` |
 | `src/retrieval/lexical.c`, `src/retrieval/hybrid.c` | Okapi BM25 front-end (stop-word drop), RRF (`k = 60`), per-session cap, MMR cosine dedup, recency decay, time bounds, cross-harness routing | `test_lexical`, `test_hybrid` |
@@ -85,7 +89,7 @@ remaining future layers are tracked in [ROADMAP.md](ROADMAP.md).
 | `cli/main.c`, `cli/harness.c` | `xksm` CLI (`init`, `info`, `version`, `import`, `search`, `recall`, `explain`, `semantic`, `port`, `doctor`, `backup`, `restore`, `sync`, `merge`, `export`, `verify`, `mirror`, `hook`, `turn`, `context`, `transcripts`, `sessions`, `forget`, `pause`, `mcp`) | `tests/cli_harness.sh` |
 | `tools/artichoke_port.c` | standalone `artichoke` tool (`port`, `verify-parity`, `inspect`, `bench`); ONLY binary linking `libsqlite3` (read-only) | `artichoke verify-parity` |
 | `integrations/` | Claude Code plugin, AGY native plugin (`xksm-agy-mcp`), `omp` extension + MCP, Cursor 3.30+ hooks | `agy plugin validate --strict`, `tests/install_smoke.sh` |
-| `tui/` | `xksm-tui` (Rust std only, MSRV 1.75, zero SQLite, `Cargo.lock` v3, portable C17 `src/termshim.c`, 8 self-sufficient tabs, background workers) | `tui_unit`, `xksm-tui`, Clippy `-D warnings` |
+| `tui/` | `xksm-tui` (Rust std only, MSRV 1.75, zero SQLite, `Cargo.lock` v3, portable C17 `src/termshim.c`, 9 self-sufficient tabs including real-time Engine telemetry & Tab 9 Hook Injection Monitor, background workers) | `tui_unit`, `xksm-tui`, Clippy `-D warnings` |
 | `tools/` | `install.sh` (+ `--uninstall`), `build-static-linux.sh`, `release-check.sh`, `port_words.sh`, `port_build.c` | `tests/install_smoke.sh`, `tools/release-check.sh` |
 
 ## Invariants

@@ -1,7 +1,8 @@
 /* mirror.c: readable file tree of agent sessions backed by zero-SQLite Artichoke. */
-#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #include "internal.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -80,6 +81,11 @@ static int write_file(const char *path, const char *data, size_t n)
             return 0;
         }
         off += (size_t)w;
+    }
+    if (fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        return 0;
     }
     if (close(fd) != 0 || rename(tmp, path) != 0) {
         unlink(tmp);
@@ -179,6 +185,8 @@ static xksm_status mirror_turn_ex(xksm *x, const char *root, xksm_id source, int
     }
 
     int ok = xksm__mkdir_p(dir) && write_file(path, (const char *)(body ? body : ""), has_body ? blen : 0u);
+    if (ok && has_body && blen > 0)
+        art_telem_record_io(x->art, 0ull, (uint64_t)blen);
     free(body);
     if (!ok)
         return xksm__fail(x, XKSM_EIO, "mirror: cannot write %s: %s", path, strerror(errno));
@@ -206,6 +214,84 @@ static xksm_status mirror_turn_ex(xksm *x, const char *root, xksm_id source, int
 xksm_status xksm_mirror_turn(xksm *x, const char *root, xksm_id source)
 {
     return mirror_turn_ex(x, root, source, 1, NULL, 0, NULL, 0, NULL, 0);
+}
+
+static void sanitize_ns(const char *ns, char *out, size_t cap)
+{
+    size_t j = 0;
+    if (!ns || !*ns)
+        ns = "default";
+    for (size_t i = 0; ns[i] && j + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)ns[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.')
+            out[j++] = (char)c;
+        else
+            out[j++] = '_';
+    }
+    if (j == 0 && cap > 1)
+        out[j++] = '_';
+    out[j] = 0;
+}
+
+xksm_status xksm_mirror_memory(xksm *x, const char *root, xksm_id mem_id)
+{
+    if (!x || !x->art || !root || !*root || mem_id <= 0)
+        return XKSM_EINVAL;
+    xksm_memory m;
+    xksm_status rc = xksm_memory_get(x, mem_id, &m);
+    if (rc != XKSM_OK)
+        return rc;
+    if (m.source_id != 0) {
+        xksm_memory_free(&m);
+        return XKSM_OK; /* turn/source-backed memories are mirrored by source */
+    }
+    char ns_safe[64], stamp[40], dir[PATHMAX], rel[PATHMAX], path[PATHMAX];
+    sanitize_ns(m.ns, ns_safe, sizeof ns_safe);
+    int64_t ts = m.event_us != XKSM_TIME_NONE ? m.event_us : m.created_us;
+    local_stamp(ts, "%Y-%m-%d_%H-%M-%S", stamp, sizeof stamp);
+    int dn = snprintf(dir, sizeof dir, "%s/notes/%s", root, ns_safe);
+    int rn = snprintf(rel, sizeof rel, "notes/%s/%s.%03d_id%lld_%02x%02x%02x%02x.md", ns_safe,
+                      stamp, (int)(((ts / 1000) % 1000 + 1000) % 1000), (long long)m.id,
+                      m.checksum[0], m.checksum[1], m.checksum[2], m.checksum[3]);
+    int pn = snprintf(path, sizeof path, "%s/%s", root, rel);
+    if (dn < 0 || (size_t)dn >= sizeof dir || rn < 0 || (size_t)rn >= sizeof rel || pn < 0 ||
+        (size_t)pn >= sizeof path) {
+        xksm_memory_free(&m);
+        return XKSM_EINVAL;
+    }
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof hdr,
+                      "<!-- xksm-memory: ns=%s category=%d event_us=%lld importance=%.4f pinned=%d -->\n",
+                      m.ns ? m.ns : "default", (int)m.category, (long long)ts, m.importance,
+                      m.pinned ? 1 : 0);
+    if (hl <= 0 || (size_t)hl >= sizeof hdr) {
+        xksm_memory_free(&m);
+        return XKSM_EINVAL;
+    }
+    size_t total = (size_t)hl + m.text_len;
+    char *buf = malloc(total + 1);
+    if (!buf) {
+        xksm_memory_free(&m);
+        return XKSM_ENOMEM;
+    }
+    memcpy(buf, hdr, (size_t)hl);
+    if (m.text_len)
+        memcpy(buf + hl, m.text, m.text_len);
+    buf[total] = 0;
+    int ok = xksm__mkdir_p(dir) && write_file(path, buf, total);
+    free(buf);
+    if (ok) {
+        art_telem_record_io(x->art, 0ull, (uint64_t)total);
+        char cur[PATHMAX];
+        if (!kv_str(x, "mirror:root", cur, sizeof cur) || strcmp(cur, root))
+            (void)xksm_kv_put(x, "mirror:root", root, strlen(root));
+        char mkey[64];
+        snprintf(mkey, sizeof mkey, "mirror:mem:%lld", (long long)m.id);
+        (void)xksm_kv_put(x, mkey, rel, (size_t)rn);
+    }
+    xksm_memory_free(&m);
+    return ok ? XKSM_OK : xksm__fail(x, XKSM_EIO, "mirror: cannot write %s", path);
 }
 
 typedef struct sess_rec {
@@ -269,6 +355,23 @@ xksm_status xksm_mirror_rebuild(xksm *x, const char *root, size_t *written)
         else
             art_rollback(x->art);
     }
+    /* Also mirror all standalone (source_id == 0) active memories into notes/<ns>/...md */
+    if (rc == XKSM_OK) {
+        xksm_id *mids = NULL;
+        size_t nm = 0;
+        if (xksm_memory_ids(x, NULL, 0, 0, &mids, &nm) == XKSM_OK) {
+            for (size_t i = 0; i < nm; ++i) {
+                xksm_memory mm;
+                if (xksm_memory_get(x, mids[i], &mm) == XKSM_OK) {
+                    int standalone = (mm.source_id == 0);
+                    xksm_memory_free(&mm);
+                    if (standalone && xksm_mirror_memory(x, root, mids[i]) == XKSM_OK)
+                        ++done;
+                }
+            }
+            free(mids);
+        }
+    }
     for (size_t k = 0; k < nsr; ++k)
         free(srecs[k].dir);
     free(srecs);
@@ -276,6 +379,410 @@ xksm_status xksm_mirror_rebuild(xksm *x, const char *root, size_t *written)
     if (written)
         *written = rc == XKSM_OK ? done : 0;
     return rc;
+}
+
+/* ---- Crash-proof plain-text .md <-> DB bidirectional reconciliation ---------------------- */
+
+typedef struct md_file_ent {
+    char *path;
+    char *rel;
+    uint64_t size;
+} md_file_ent;
+
+typedef struct md_list {
+    md_file_ent *items;
+    size_t count, cap;
+    uint64_t total_bytes;
+} md_list;
+
+static void md_list_free(md_list *l)
+{
+    for (size_t i = 0; i < l->count; ++i) {
+        free(l->items[i].path);
+        free(l->items[i].rel);
+    }
+    free(l->items);
+    memset(l, 0, sizeof *l);
+}
+
+static int md_list_push(md_list *l, const char *path, const char *rel, uint64_t sz)
+{
+    if (l->count == l->cap) {
+        size_t nc = l->cap ? l->cap * 2u : 256u;
+        md_file_ent *ni = realloc(l->items, nc * sizeof *ni);
+        if (!ni)
+            return 0;
+        l->items = ni;
+        l->cap = nc;
+    }
+    size_t pl = strlen(path), rl = strlen(rel);
+    char *pc = malloc(pl + 1), *rc = malloc(rl + 1);
+    if (!pc || !rc) {
+        free(pc);
+        free(rc);
+        return 0;
+    }
+    memcpy(pc, path, pl + 1);
+    memcpy(rc, rel, rl + 1);
+    l->items[l->count++] = (md_file_ent){pc, rc, sz};
+    l->total_bytes += sz;
+    return 1;
+}
+
+static int skip_md_dir(const char *name)
+{
+    return name[0] == '.' || !strcmp(name, "backups") || !strcmp(name, "exports");
+}
+
+static void walk_md_tree(const char *root, const char *rel_dir, md_list *out)
+{
+    char dir[PATHMAX];
+    int dn = rel_dir[0] ? snprintf(dir, sizeof dir, "%s/%s", root, rel_dir)
+                        : snprintf(dir, sizeof dir, "%s", root);
+    if (dn < 0 || (size_t)dn >= sizeof dir)
+        return;
+    DIR *d = opendir(dir);
+    if (!d)
+        return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        const char *name = e->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, ".."))
+            continue;
+        char rel[PATHMAX], full[PATHMAX];
+        int rn = rel_dir[0] ? snprintf(rel, sizeof rel, "%s/%s", rel_dir, name)
+                            : snprintf(rel, sizeof rel, "%s", name);
+        int fn = snprintf(full, sizeof full, "%s/%s", root, rel);
+        if (rn < 0 || (size_t)rn >= sizeof rel || fn < 0 || (size_t)fn >= sizeof full)
+            continue;
+        struct stat st;
+        if (lstat(full, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!rel_dir[0] && skip_md_dir(name))
+                continue;
+            if (name[0] == '.')
+                continue;
+            walk_md_tree(root, rel, out);
+        } else if (S_ISREG(st.st_mode)) {
+            size_t nl = strlen(name);
+            if (nl > 3 && !strcmp(name + nl - 3, ".md") && strcmp(name, "session.md") != 0)
+                (void)md_list_push(out, full, rel, (uint64_t)(st.st_size > 0 ? st.st_size : 0));
+        }
+    }
+    closedir(d);
+}
+
+static int64_t parse_iso_utc(const char *s, size_t n)
+{
+    char t[48];
+    if (n < 19 || n >= sizeof t)
+        return 0;
+    memcpy(t, s, n);
+    t[n] = 0;
+    struct tm tm = {0};
+    if (sscanf(t, "%4d-%2d-%2dT%2d:%2d:%2d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday, &tm.tm_hour,
+               &tm.tm_min, &tm.tm_sec) != 6)
+        return 0;
+    tm.tm_year -= 1900;
+    tm.tm_mon -= 1;
+    size_t i = 19;
+    int64_t frac = 0;
+    if (i < n && t[i] == '.') {
+        ++i;
+        int64_t scale = 100000;
+        while (i < n && t[i] >= '0' && t[i] <= '9') {
+            frac += (int64_t)(t[i] - '0') * scale;
+            scale /= 10;
+            ++i;
+        }
+    }
+    int64_t off_sec = 0;
+    if (i < n && (t[i] == '+' || t[i] == '-')) {
+        int sign = t[i] == '+' ? 1 : -1;
+        ++i;
+        if (n - i >= 5 && t[i + 2] == ':') {
+            int hh = (t[i] - '0') * 10 + (t[i + 1] - '0');
+            int mm = (t[i + 3] - '0') * 10 + (t[i + 4] - '0');
+            off_sec = (int64_t)sign * ((int64_t)hh * 3600 + (int64_t)mm * 60);
+        } else if (n - i >= 4) {
+            int hh = (t[i] - '0') * 10 + (t[i + 1] - '0');
+            int mm = (t[i + 2] - '0') * 10 + (t[i + 3] - '0');
+            off_sec = (int64_t)sign * ((int64_t)hh * 3600 + (int64_t)mm * 60);
+        }
+    }
+    return ((int64_t)timegm(&tm) - off_sec) * 1000000 + frac;
+}
+
+static char *read_file_all(const char *path, size_t *len_out)
+{
+    *len_out = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return NULL;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < 0) {
+        fclose(f);
+        return NULL;
+    }
+    size_t sz = (size_t)st.st_size;
+    char *buf = malloc(sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t got = sz ? fread(buf, 1, sz, f) : 0;
+    fclose(f);
+    buf[got] = 0;
+    *len_out = got;
+    return buf;
+}
+
+static void read_session_cwd(const char *root, const char *harness, const char *sdir,
+                             char *out, size_t cap)
+{
+    out[0] = 0;
+    char p[PATHMAX];
+    int n = snprintf(p, sizeof p, "%s/%s/%s/session.md", root, harness, sdir);
+    if (n < 0 || (size_t)n >= sizeof p)
+        return;
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return;
+    char line[PATHMAX];
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "- working directory: ", 21)) {
+            char *v = line + 21;
+            size_t vl = strlen(v);
+            while (vl > 0 && (v[vl - 1] == '\n' || v[vl - 1] == '\r'))
+                v[--vl] = 0;
+            if (vl > 0 && strcmp(v, "-") != 0)
+                snprintf(out, cap, "%s", v);
+            break;
+        }
+    }
+    fclose(f);
+}
+
+static int is_trace_role_name(const char *role)
+{
+    return !strcmp(role, "tool_use") || !strcmp(role, "tool_result") || !strcmp(role, "thinking");
+}
+
+xksm_status xksm_md_sync(xksm *x, const char *root, uint32_t build_trigger,
+                         xksm_md_sync_report *rep)
+{
+    if (!x || !x->art || !root || !*root)
+        return XKSM_EINVAL;
+    double t0 = xksm__now_s();
+    int64_t start_us = xksm__now_us();
+    xksm_md_sync_report r = {0};
+
+    art_telem_update_build(x->art, 1u, 1u, build_trigger, 0ull, 0ull, start_us, 0ull, 0ull, 0ull);
+    md_list files = {0};
+    walk_md_tree(root, "", &files);
+    r.md_files = files.count;
+    r.md_bytes = files.total_bytes;
+
+    uint64_t bytes_done = 0;
+    for (size_t i = 0; i < files.count; ++i) {
+        const md_file_ent *fe = &files.items[i];
+        size_t flen = 0;
+        char *data = read_file_all(fe->path, &flen);
+        if (!data) {
+            r.errors++;
+            continue;
+        }
+        bytes_done += (uint64_t)flen;
+        art_telem_record_io(x->art, (uint64_t)flen, 0ull);
+
+        if (!strncmp(data, "<!-- xksm-memory: ", 18)) {
+            /* Standalone note / memory file */
+            char *nl = memchr(data, '\n', flen);
+            char ns[64] = "default";
+            int cat = XKSM_CAT_EPISODIC, pin = 0;
+            long long ev_us = 0;
+            double imp = 0.5;
+            if (nl) {
+                *nl = 0;
+                const char *p;
+                if ((p = strstr(data, "ns=")) != NULL)
+                    sscanf(p + 3, "%63s", ns);
+                if ((p = strstr(data, "category=")) != NULL)
+                    sscanf(p + 9, "%d", &cat);
+                if ((p = strstr(data, "event_us=")) != NULL)
+                    sscanf(p + 9, "%lld", &ev_us);
+                if ((p = strstr(data, "importance=")) != NULL)
+                    sscanf(p + 11, "%lf", &imp);
+                if ((p = strstr(data, "pinned=")) != NULL)
+                    sscanf(p + 7, "%d", &pin);
+                const char *body = nl + 1;
+                size_t blen = flen - (size_t)(body - data);
+                xksm_memory_in in = {0};
+                in.ns = ns;
+                in.category = (cat >= 0 && cat <= XKSM_CAT_ARCHIVAL) ? (xksm_category)cat
+                                                                      : XKSM_CAT_EPISODIC;
+                in.text = body;
+                in.text_len = blen;
+                in.event_us = ev_us > 0 ? (int64_t)ev_us : xksm__now_us();
+                in.importance = (imp >= 0.0 && imp <= 1.0) ? imp : 0.5;
+                xksm_id mid = 0;
+                xksm_status s = xksm_memory_add(x, &in, &mid);
+                if (s == XKSM_OK) {
+                    r.ingested_from_md++;
+                    (void)pin;
+                } else if (s == XKSM_EXISTS) {
+                    r.skipped_existing++;
+                } else {
+                    r.errors++;
+                }
+            }
+        } else {
+            /* Turn file: <harness>/<YYYY-MM-DD_HHMMSS>_<sid>/<stamp>_<role>_<sha8>.md */
+            const char *s1 = strchr(fe->rel, '/');
+            const char *s2 = s1 ? strchr(s1 + 1, '/') : NULL;
+            const char *nl = memchr(data, '\n', flen);
+            int handled = 0;
+            if (s1 && s2 && nl && (size_t)(s1 - fe->rel) < 48) {
+                char har[64], sdir[320], sid[320], role[32];
+                snprintf(har, sizeof har, "%.*s", (int)(s1 - fe->rel), fe->rel);
+                snprintf(sdir, sizeof sdir, "%.*s", (int)(s2 - s1 - 1), s1 + 1);
+                /* Extract full session id after YYYY-MM-DD_HHMMSS_ prefix (18 chars) */
+                if (strlen(sdir) > 18 && sdir[4] == '-' && sdir[7] == '-' && sdir[10] == '_' &&
+                    sdir[17] == '_')
+                    snprintf(sid, sizeof sid, "%s", sdir + 18);
+                else
+                    snprintf(sid, sizeof sid, "%s", sdir);
+                /* Parse header line: "<ISO8601> | <role> | session <sid8>" */
+                char hline[256];
+                size_t hl = (size_t)(nl - data);
+                if (hl < sizeof hline) {
+                    memcpy(hline, data, hl);
+                    hline[hl] = 0;
+                    char *p1 = strstr(hline, " | ");
+                    char *p2 = p1 ? strstr(p1 + 3, " | session ") : NULL;
+                    if (p1 && p2 && (size_t)(p2 - (p1 + 3)) < sizeof role) {
+                        snprintf(role, sizeof role, "%.*s", (int)(p2 - (p1 + 3)), p1 + 3);
+                        int64_t ev_us = parse_iso_utc(hline, (size_t)(p1 - hline));
+                        if (ev_us <= 0)
+                            ev_us = xksm__now_us();
+                        char uri[640], ns[80];
+                        snprintf(uri, sizeof uri, "xksm-turn://%s/%s/%s/%lld", har, sid, role,
+                                 (long long)ev_us);
+                        if (is_trace_role_name(role))
+                            snprintf(ns, sizeof ns, "%s-trace", har);
+                        else
+                            snprintf(ns, sizeof ns, "%s", har);
+                        xksm_import_opts io = {0};
+                        io.ns = ns;
+                        io.category = XKSM_CAT_EPISODIC;
+                        io.format = XKSM_FMT_TEXT;
+                        io.event_us = ev_us;
+                        xksm_import_result ir;
+                        xksm_status s = xksm_import_buffer(x, uri, data, flen, &io, &ir);
+                        if (s == XKSM_OK) {
+                            r.ingested_from_md++;
+                            char cwd[PATHMAX];
+                            read_session_cwd(root, har, sdir, cwd, sizeof cwd);
+                            (void)xksm_session_touch(x, har, sid, cwd[0] ? cwd : NULL, ev_us);
+                            char fkey[64];
+                            snprintf(fkey, sizeof fkey, "mirror:file:%lld", (long long)ir.source_id);
+                            (void)xksm_kv_put(x, fkey, fe->rel, strlen(fe->rel));
+                        } else if (s == XKSM_EXISTS) {
+                            r.skipped_existing++;
+                        } else {
+                            r.errors++;
+                        }
+                        handled = 1;
+                    }
+                }
+            }
+            if (!handled && flen > 0) {
+                /* Arbitrary plain-text .md file inside XKS-memories */
+                char uri[PATHMAX + 16];
+                snprintf(uri, sizeof uri, "file://%s", fe->path);
+                xksm_import_opts io = {0};
+                io.ns = "documents";
+                io.category = XKSM_CAT_SEMANTIC;
+                io.format = XKSM_FMT_MARKDOWN;
+                io.event_us = xksm__now_us();
+                xksm_import_result ir;
+                xksm_status s = xksm_import_buffer(x, uri, data, flen, &io, &ir);
+                if (s == XKSM_OK)
+                    r.ingested_from_md++;
+                else if (s == XKSM_EXISTS)
+                    r.skipped_existing++;
+                else
+                    r.errors++;
+            }
+        }
+        free(data);
+
+        if ((i & 255u) == 255u || i + 1u == files.count) {
+            double dt = xksm__now_s() - t0;
+            uint64_t ops_s = dt > 1e-6 ? (uint64_t)((double)(i + 1u) / dt) : 0ull;
+            uint64_t kib_s = dt > 1e-6 ? (uint64_t)(((double)bytes_done / 1024.0) / dt) : 0ull;
+            art_telem_update_build(x->art, 1u, 2u, build_trigger, (uint64_t)(i + 1u),
+                                   (uint64_t)files.count, start_us, 0ull, ops_s, kib_s);
+        }
+    }
+
+    /* Reverse pass: ensure every active DB turn/note has its plain-text .md file on disk */
+    xksm_id *sids = NULL;
+    size_t nsids = 0;
+    if (art_source_ids_with_prefix(x->art, "xksm-turn://", 1, &sids, &nsids) == XKSM_OK) {
+        for (size_t i = 0; i < nsids; ++i) {
+            char fkey[64], rel[PATHMAX], full[PATHMAX];
+            snprintf(fkey, sizeof fkey, "mirror:file:%lld", (long long)sids[i]);
+            int have = 0;
+            if (kv_str(x, fkey, rel, sizeof rel)) {
+                int fn = snprintf(full, sizeof full, "%s/%s", root, rel);
+                struct stat st;
+                if (fn > 0 && (size_t)fn < sizeof full && stat(full, &st) == 0 && st.st_size > 0)
+                    have = 1;
+            }
+            if (!have && xksm_mirror_turn(x, root, sids[i]) == XKSM_OK)
+                r.written_to_md++;
+        }
+        free(sids);
+    }
+    xksm_id *mids = NULL;
+    size_t nmids = 0;
+    if (xksm_memory_ids(x, NULL, 0, 0, &mids, &nmids) == XKSM_OK) {
+        for (size_t i = 0; i < nmids; ++i) {
+            xksm_memory mm;
+            if (xksm_memory_get(x, mids[i], &mm) == XKSM_OK) {
+                int standalone = (mm.source_id == 0);
+                xksm_memory_free(&mm);
+                if (standalone) {
+                    char mkey[64], rel[PATHMAX], full[PATHMAX];
+                    snprintf(mkey, sizeof mkey, "mirror:mem:%lld", (long long)mids[i]);
+                    int have = 0;
+                    if (kv_str(x, mkey, rel, sizeof rel)) {
+                        int fn = snprintf(full, sizeof full, "%s/%s", root, rel);
+                        struct stat st;
+                        if (fn > 0 && (size_t)fn < sizeof full && stat(full, &st) == 0 &&
+                            st.st_size > 0)
+                            have = 1;
+                    }
+                    if (!have && xksm_mirror_memory(x, root, mids[i]) == XKSM_OK)
+                        r.written_to_md++;
+                }
+            }
+        }
+        free(mids);
+    }
+
+    (void)xksm_kv_put(x, "mirror:root", root, strlen(root));
+    r.md_files += r.written_to_md;
+    r.seconds = xksm__now_s() - t0;
+    uint64_t synced = r.md_files > r.errors ? (r.md_files - r.errors) : 0ull;
+    art_telem_update_md_sync(x->art, (uint64_t)r.md_files, r.md_bytes, synced, (uint64_t)r.errors,
+                             xksm__now_us());
+    md_list_free(&files);
+    if (rep)
+        *rep = r;
+    return XKSM_OK;
 }
 
 static void unlink_source_file(xksm *x, xksm_id source)

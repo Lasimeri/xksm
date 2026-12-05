@@ -44,4 +44,20 @@ float art_dot_f16_f32_avx2_fma_f16c(const uint16_t *row_f16, const float *q_f32,
 void art_dot4_f16_f32(const uint16_t *base, size_t stride_u16, const float *q_f32, size_t dim,
                       float out[4]);
 
+/* ---- Orthogonal-Rotated Q4 (64 B/vec) + 1-Bit Binary (16 B/vec) for D=128 ----
+ * Inspired by barrhawk/kvhawk ann_index.py: deterministic 2-round orthogonal RWHT
+ * (Q^T Q = I, 0 bytes matrix storage) eliminates outlier dimensions before quantization,
+ * keeping 133k..500k vectors inside 32 MiB L3 (Q4) and 1M..2M vectors inside L3 (1-bit). */
+void art_rot_rwht_128(const float in[128], float out[128]);
+void art_quant_encode_128(const float v_unit[128], uint64_t out_bin[2], uint8_t out_q4[64],
+                          float *out_invn);
+void art_quant_prep_query_128(const float q_unit[128], uint64_t q_bin[2], int8_t qe[64],
+                              int8_t qo[64], int32_t *q_bias);
+int32_t art_dot_q4_128_raw(const uint8_t row[64], const int8_t qe[64], const int8_t qo[64],
+                           int32_t q_bias);
+static inline int art_hamming_128(const uint64_t a[2], const uint64_t b[2])
+{
+    return __builtin_popcountll(a[0] ^ b[0]) + __builtin_popcountll(a[1] ^ b[1]);
+}
+
 #endif /* ARTICHOKE_SIMD_H */

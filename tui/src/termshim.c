@@ -1,6 +1,6 @@
 /* termshim.c: portable C17 POSIX shim for xksm-tui.
  * Keeps OS-specific struct layouts (termios, winsize, pollfd, tm, sigaction) out of Rust FFI
- * so xksm-tui builds cleanly across Linux (glibc/musl, x86_64/aarch64) and BSD/macOS with
+ * so xksm-tui builds cleanly on Linux x86_64 (glibc/musl) and BSD/macOS with
  * zero third-party Rust crates. */
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700

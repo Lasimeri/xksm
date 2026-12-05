@@ -136,8 +136,8 @@ int main(int argc, char **argv)
         live += alive[i];
     CHECK(s.records == live && s.capacity == (uint32_t)((live + 3) / 4));
 
-    /* optional byte ceiling: off by default; when set it evicts at once and holds */
-    CHECK(s.byte_limit == 0 && s.bytes > 0);
+    /* host RAM memory buffer defaults to 256 MiB; explicit byte ceiling evicts at once and holds */
+    CHECK(s.byte_limit == XKSM_CACHE_BYTES_DEFAULT && s.bytes > 0);
     size_t per = s.bytes / s.resident, lim = per * 40;
     xksm_cache_set_byte_limit(x, lim);
     s = stats(x);

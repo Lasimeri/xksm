@@ -64,6 +64,9 @@ void xksm_config_defaults(xksm_config *cfg)
     cfg->recall_code = 1;
     xksm_auto_threads(&cfg->threads, &cfg->embed_threads);
     cfg->cache_percent = XKSM_CACHE_PCT_DEFAULT;
+    cfg->cache_mb = XKSM_CACHE_MB_DEFAULT;
+    cfg->l3_buffer_mb = XKSM_L3_MB_DEFAULT;
+    snprintf(cfg->ngram_residency, sizeof cfg->ngram_residency, "ram");
     cfg->auto_rebuild_threshold = 500;
     cfg->github_repo[0] = 0;
     snprintf(cfg->backup_schedule, sizeof cfg->backup_schedule, "off");
@@ -147,7 +150,14 @@ static void apply_kv(xksm_config *c, const char *k, const char *v)
         }
     } else if (!strcmp(k, "cache_percent"))
         c->cache_percent = clamp_int(atoi(v), XKSM_CACHE_PCT_MIN, XKSM_CACHE_PCT_MAX);
-    else if (!strcmp(k, "auto_rebuild_threshold"))
+    else if (!strcmp(k, "cache_mb"))
+        c->cache_mb = clamp_int(atoi(v), 0, 65536);
+    else if (!strcmp(k, "l3_buffer_mb"))
+        c->l3_buffer_mb = clamp_int(atoi(v), XKSM_L3_MB_MIN, XKSM_L3_MB_MAX);
+    else if (!strcmp(k, "ngram_residency")) {
+        if (!strcmp(v, "ram") || !strcmp(v, "disk"))
+            snprintf(c->ngram_residency, sizeof c->ngram_residency, "%s", v);
+    } else if (!strcmp(k, "auto_rebuild_threshold"))
         c->auto_rebuild_threshold = clamp_int(atoi(v), 50, 50000);
     else if (!strcmp(k, "github_repo"))
         snprintf(c->github_repo, sizeof c->github_repo, "%s", v);
@@ -211,6 +221,9 @@ xksm_status xksm_config_load(xksm_config *cfg)
     if ((e = getenv("XKSM_THREADS")) && *e) apply_kv(cfg, "threads", e);
     if ((e = getenv("XKSM_EMBED_THREADS")) && *e) apply_kv(cfg, "embed_threads", e);
     if ((e = getenv("XKSM_CACHE_PERCENT")) && *e) apply_kv(cfg, "cache_percent", e);
+    if ((e = getenv("XKSM_CACHE_MB")) && *e) apply_kv(cfg, "cache_mb", e);
+    if ((e = getenv("XKSM_L3_MB")) && *e) apply_kv(cfg, "l3_buffer_mb", e);
+    if ((e = getenv("XKSM_NGRAM_MODE")) && *e) apply_kv(cfg, "ngram_residency", e);
     if ((e = getenv("XKSM_REBUILD_THRESHOLD")) && *e) apply_kv(cfg, "auto_rebuild_threshold", e);
     if ((e = getenv("XKSM_GITHUB_REPO")) && *e) apply_kv(cfg, "github_repo", e);
     if (cfg->turn_recall_max < cfg->turn_recall_min)
@@ -260,6 +273,9 @@ xksm_status xksm_config_save(const xksm_config *cfg)
                      "threads = %d\n"
                      "embed_threads = %d\n"
                      "cache_percent = %d\n"
+                     "cache_mb = %d\n"
+                     "l3_buffer_mb = %d\n"
+                     "ngram_residency = %s\n"
                      "auto_rebuild_threshold = %d\n"
                      "github_repo = %s\n"
                      "backup_schedule = %s\n",
@@ -277,6 +293,10 @@ xksm_status xksm_config_save(const xksm_config *cfg)
                      clamp_int(th, 1, XKSM_THREADS_MAX),
                      clamp_int(eth, 1, XKSM_THREADS_MAX),
                      clamp_int(cfg->cache_percent, XKSM_CACHE_PCT_MIN, XKSM_CACHE_PCT_MAX),
+                     clamp_int(cfg->cache_mb, 0, 65536),
+                     clamp_int(cfg->l3_buffer_mb > 0 ? cfg->l3_buffer_mb : XKSM_L3_MB_DEFAULT,
+                               XKSM_L3_MB_MIN, XKSM_L3_MB_MAX),
+                     (!strcmp(cfg->ngram_residency, "disk")) ? "disk" : "ram",
                      clamp_int(cfg->auto_rebuild_threshold, 50, 50000),
                      cfg->github_repo,
                      cfg->backup_schedule[0] ? cfg->backup_schedule : "off");

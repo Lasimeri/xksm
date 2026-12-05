@@ -28,8 +28,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use store::{
     config_dir, default_store_path, have_bin_on_path, home_dir, memory_root_dir, pq_default_prefix,
-    probe_harnesses, probe_pq_status, uri_parts, BackupReport, BuildReport, Config, EngineInfo,
-    HarnessProbe, Hit, Memory, NsCount, PqStatus, Session, Store,
+    probe_harnesses, probe_login_service, probe_pq_status, read_host_mem, uri_parts, BackupReport,
+    BuildReport, Config, EngineInfo, HarnessProbe, Hit, HookEvent, HostMemInfo, Memory, NsCount,
+    PqStatus, Session, Store, Telemetry,
 };
 use term::{
     list, paragraph, paragraph_height, str_width, InputReader, Item, Key, Rect, Screen, Sel, Style,
@@ -39,7 +40,100 @@ use term::{
 const PAGE: usize = 200;
 const POLL_MS: i32 = 200; /* key wait per loop = the longest a store change waits to show */
 const TUI_VERSION: &str = env!("CARGO_PKG_VERSION");
-const L3_RESIDENCY_BYTES: u64 = 32 * 1024 * 1024;
+
+fn gauge_bar(used: u64, cap: u64, width: usize) -> String {
+    let w = width.max(6);
+    let ratio = if cap == 0 {
+        0.0
+    } else {
+        (used as f64 / cap as f64).clamp(0.0, 1.0)
+    };
+    let filled = ((ratio * w as f64).round() as usize).min(w);
+    let mut s = String::with_capacity(w * 3 + 2);
+    s.push('[');
+    for i in 0..w {
+        s.push(if i < filled { '█' } else { '░' });
+    }
+    s.push(']');
+    s
+}
+
+fn sparkline(vals: &[u32]) -> String {
+    if is_deterministic() {
+        return "································".into();
+    }
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let maxv = vals.iter().copied().max().unwrap_or(0);
+    let mut out = String::with_capacity(vals.len() * 3);
+    for &v in vals {
+        if v == 0 || maxv == 0 {
+            out.push('·');
+        } else {
+            let idx = ((v as f64 / maxv as f64) * 7.0).round().clamp(0.0, 7.0) as usize;
+            out.push(BARS[idx]);
+        }
+    }
+    out
+}
+
+fn scan_mode_label(mode: u32) -> &'static str {
+    match mode {
+        1 => "Q4->F16",
+        2 => "BIN->Q4->F16",
+        _ => "F16",
+    }
+}
+
+fn build_state_label(st: u32) -> &'static str {
+    match st {
+        1 => "RUNNING",
+        2 => "OK (synced)",
+        3 => "ERROR",
+        _ => "IDLE",
+    }
+}
+
+fn build_phase_label(ph: u32) -> &'static str {
+    match ph {
+        1 => "1/6 scan .md",
+        2 => "2/6 reconcile DB",
+        3 => "3/6 semantic F16",
+        4 => "4/6 pack Q4+Bin",
+        5 => "5/6 lex.inv BM25",
+        6 => "6/6 warm RAM+L3",
+        _ => "ready",
+    }
+}
+
+fn build_trigger_label(tr: u32) -> &'static str {
+    match tr {
+        1 => "login-service",
+        2 => "md-sync",
+        _ => "manual",
+    }
+}
+
+fn fmt_rate_kib(kib_s: f64) -> String {
+    if is_deterministic() {
+        "# KiB/s".into()
+    } else if kib_s >= 1024.0 {
+        format!("{:.2} MiB/s", kib_s / 1024.0)
+    } else {
+        format!("{:.1} KiB/s", kib_s)
+    }
+}
+
+fn fmt_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1e6)
+    } else if n >= 10_000 {
+        format!("{:.1}k", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
 
 /// test mode (--script / --dump-tab): measured durations print as # so snapshots are exact
 static DETERMINISTIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -300,25 +394,27 @@ const TABS: [Tab; 8] = [
 ];
 
 const TAB_NAMES: [&str; 8] = [
-    "1 Sessions",
+    "1 Sess",
     "2 Recall",
-    "3 Memories",
-    "4 Engine",
+    "3 Mems",
+    "4 Eng+Hook",
     "5 Store",
     "6 Backup",
-    "7 Harnesses",
+    "7 Agents",
     "8 Config",
 ];
 
 fn parse_tab_name(s: &str) -> Option<Tab> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "1" | "sessions" | "session" => Some(Tab::Sessions),
+        "1" | "sessions" | "session" | "sess" => Some(Tab::Sessions),
         "2" | "recall" | "search" => Some(Tab::Recall),
-        "3" | "memories" | "memory" => Some(Tab::Memories),
-        "4" | "engine" | "embedding" | "semantic" => Some(Tab::Engine),
+        "3" | "memories" | "memory" | "mems" => Some(Tab::Memories),
+        "4" | "engine" | "embedding" | "semantic" | "9" | "hooks" | "hook" | "inject" | "telemetry" => {
+            Some(Tab::Engine)
+        }
         "5" | "store" | "health" => Some(Tab::Store),
         "6" | "backup" | "sync" | "cnsa" => Some(Tab::Backup),
-        "7" | "harnesses" | "harness" | "setup" => Some(Tab::Harnesses),
+        "7" | "harnesses" | "harness" | "agents" | "setup" => Some(Tab::Harnesses),
         "8" | "config" | "settings" => Some(Tab::Config),
         _ => None,
     }
@@ -389,6 +485,12 @@ impl TimeRange {
     }
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum BackupPage {
+    Encrypt,
+    DecryptImport,
+}
+
 #[derive(PartialEq)]
 enum Input {
     None,
@@ -399,8 +501,10 @@ enum Input {
     Merge,
     Restore,
     ExportSpec,
+    DecryptSpec,
     GithubBackup,
     GithubSync,
+    GithubRestore,
     MigrateSrc,
     MigrateDst,
     ConfigVal(usize),
@@ -423,6 +527,7 @@ struct OutputOverlay {
 enum BgResult {
     Build(Result<BuildReport, String>),
     LexRebuild(Result<(), String>),
+    QuantRebuild(Result<(), String>),
     MirrorRebuild(Result<usize, String>),
     VerifyStore(Result<(i64, xksm_verify_report), String>),
     VerifyBackup(String, Result<(i64, xksm_verify_report), String>),
@@ -474,10 +579,13 @@ struct Snap {
     size: u64,
     mode: u32,
     engine: EngineInfo,
+    telem: Telemetry,
     threads: (i32, i32),
     auto_threads: (i32, i32),
     pq: PqStatus,
     legacy_sqlite: Option<String>,
+    host_mem: HostMemInfo,
+    login_svc: String,
 }
 
 struct App {
@@ -488,10 +596,22 @@ struct App {
     // live updates: the store's change counter, polled every loop
     live: bool,
     change: i64,
+    last_telem_sig: (u64, u64, u64, u64, u64),
     next_sync: Instant,
     last_change_us: i64,
     last_delta: i64,
+    io_prev_read: u64,
+    io_prev_write: u64,
+    io_prev_at: Instant,
+    io_read_kib_s: f64,
+    io_write_kib_s: f64,
     snap: Snap,
+    // real-time hook injection monitor (Tab 9)
+    hook_events: Vec<HookEvent>,
+    hook_state: Sel,
+    hook_harness_ix: usize,
+    hook_payload_scroll: u16,
+    hook_payload_focus: bool,
     // sessions
     harnesses: Vec<String>,
     harness_ix: usize, // 0 = all
@@ -519,9 +639,12 @@ struct App {
     mems_done: bool, // every memory of the namespace is loaded
     // store / migration wizard
     migrate_src: String,
-    // backup tab
+    // backup tab (paired Backup & Encrypt / Decrypt & Import pages)
+    backup_page: BackupPage,
     backups: Vec<BackupFile>,
     backup_state: Sel,
+    decrypt_items: Vec<BackupFile>,
+    decrypt_state: Sel,
     last_backup: Option<(String, BackupReport)>,
     backup_verified: Option<(String, i64, xksm_verify_report)>,
     // harnesses tab (all 4 harnesses)
@@ -684,14 +807,25 @@ impl App {
         let mut a = App {
             st,
             tab: Tab::Sessions,
-            status: "? help  q quit  Tab or 1-8 views  Enter open  a live updates on/off".into(),
+            status: "? help  q quit  Tab or 1-9 views  Enter open  a live updates on/off".into(),
             help: false,
             live: true,
             change: 0,
+            last_telem_sig: (0, 0, 0, 0, 0),
             next_sync: Instant::now(),
             last_change_us: 0,
             last_delta: 0,
+            io_prev_read: 0,
+            io_prev_write: 0,
+            io_prev_at: Instant::now(),
+            io_read_kib_s: 0.0,
+            io_write_kib_s: 0.0,
             snap: Snap::default(),
+            hook_events: vec![],
+            hook_state: Sel::default(),
+            hook_harness_ix: 0,
+            hook_payload_scroll: 0,
+            hook_payload_focus: false,
             harnesses: vec![],
             harness_ix: 0,
             sessions: vec![],
@@ -715,8 +849,11 @@ impl App {
             mems_focus: false,
             mems_done: false,
             migrate_src: String::new(),
+            backup_page: BackupPage::Encrypt,
             backups: vec![],
             backup_state: Sel::default(),
+            decrypt_items: vec![],
+            decrypt_state: Sel::default(),
             last_backup: None,
             backup_verified: None,
             harness_probes: vec![],
@@ -744,6 +881,7 @@ impl App {
         a.reload_snap();
         a.reload_backups();
         a.reload_harness_probes();
+        a.reload_hooks();
         a.load_turns(true);
         a.load_mems(true);
         a
@@ -832,10 +970,25 @@ impl App {
         let (built, dim) = self.st.table();
         let meta = std::fs::metadata(&self.st.path).ok();
         let engine = self.st.engine_stats().unwrap_or_default();
+        let telem = self.st.telemetry();
         let disk_size = if engine.total_disk_bytes > 0 {
             engine.total_disk_bytes
         } else {
             meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        self.last_telem_sig = (
+            telem.hook_inject_total,
+            telem.scans_f16 + telem.scans_q4 + telem.scans_bin,
+            telem.ngram_embed_calls,
+            telem.recalls_total + telem.build_done + u64::from(telem.build_state),
+            telem.bytes_read_total.wrapping_add(telem.bytes_written_total),
+        );
+        self.update_io_rates(&telem);
+        let host_mem = if is_deterministic() { HostMemInfo::default() } else { read_host_mem() };
+        let login_svc = if is_deterministic() {
+            "enabled / ready".into()
+        } else {
+            probe_login_service()
         };
         self.snap = Snap {
             total: self.st.count(None),
@@ -851,12 +1004,74 @@ impl App {
                 })
                 .unwrap_or(0),
             engine,
+            telem,
             threads: self.st.threads(),
             auto_threads: Store::auto_threads(),
             pq: probe_pq_status(),
             legacy_sqlite: detect_legacy_sqlite(),
+            host_mem,
+            login_svc,
         };
         self.change = self.st.change_counter();
+    }
+
+    fn update_io_rates(&mut self, tm: &Telemetry) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.io_prev_at).as_secs_f64();
+        if self.io_prev_read == 0 && self.io_prev_write == 0 {
+            self.io_prev_read = tm.bytes_read_total;
+            self.io_prev_write = tm.bytes_written_total;
+            self.io_prev_at = now;
+            return;
+        }
+        if dt >= 0.15 {
+            let dr = tm.bytes_read_total.saturating_sub(self.io_prev_read);
+            let dw = tm.bytes_written_total.saturating_sub(self.io_prev_write);
+            self.io_read_kib_s = (dr as f64 / 1024.0) / dt;
+            self.io_write_kib_s = (dw as f64 / 1024.0) / dt;
+            self.io_prev_read = tm.bytes_read_total;
+            self.io_prev_write = tm.bytes_written_total;
+            self.io_prev_at = now;
+        }
+    }
+
+    fn reload_hooks(&mut self) {
+        let keep_seq = self
+            .hook_state
+            .selected()
+            .and_then(|i| self.filtered_hooks().get(i).map(|e| e.seq));
+        self.hook_events = self.st.hook_events();
+        let filt = self.filtered_hooks();
+        if filt.is_empty() {
+            self.hook_state.select(None);
+            self.hook_payload_scroll = 0;
+        } else if let Some(seq) = keep_seq {
+            let pos = filt.iter().position(|e| e.seq == seq).unwrap_or(0);
+            self.hook_state.select(Some(pos));
+        } else {
+            self.hook_state.select(Some(0));
+        }
+    }
+
+    fn hook_filter_harness(&self) -> Option<&'static str> {
+        const FILTER_HARNESSES: [&str; 5] = ["agy", "claude-code", "omp", "codex", "cursor"];
+        if self.hook_harness_ix == 0 {
+            None
+        } else {
+            FILTER_HARNESSES.get(self.hook_harness_ix - 1).copied()
+        }
+    }
+
+    fn filtered_hooks(&self) -> Vec<HookEvent> {
+        match self.hook_filter_harness() {
+            None => self.hook_events.clone(),
+            Some(h) => self
+                .hook_events
+                .iter()
+                .filter(|e| e.harness == h)
+                .cloned()
+                .collect(),
+        }
     }
 
     /// scan $XKSM_HOME/.backups/ for local .xksm / .enc snapshots and backup directories
@@ -911,6 +1126,66 @@ impl App {
         let pos = keep.and_then(|k| self.backups.iter().position(|b| b.name == k));
         self.backup_state
             .select(if self.backups.is_empty() { None } else { Some(pos.unwrap_or(0)) });
+
+        /* Populate Decrypt & Import list from exports/ + backups/ (.enc, .art, .jsonl, .md, .xksm) */
+        let keep_d = self
+            .decrypt_state
+            .selected()
+            .and_then(|i| self.decrypt_items.get(i))
+            .map(|b| b.path.clone());
+        let mut list_d = Vec::new();
+        for scan_dir in [exports_dir(), backups_dir()] {
+            if let Ok(rd) = std::fs::read_dir(&scan_dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let Ok(meta) = ent.metadata() else {
+                        continue;
+                    };
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = meta.permissions().mode() & 0o777;
+                    let is_enc = name.ends_with(".enc");
+                    let is_imp = is_enc
+                        || name.ends_with(".art")
+                        || name.ends_with(".jsonl")
+                        || name.ends_with(".md")
+                        || name.ends_with(".xksm");
+                    if meta.is_file() && is_imp {
+                        list_d.push(BackupFile {
+                            name: name.to_string(),
+                            path: p.to_string_lossy().into_owned(),
+                            size: meta.len(),
+                            mode,
+                            is_dir: false,
+                            encrypted: is_enc,
+                        });
+                    } else if meta.is_dir() {
+                        let enc_dir = p.join("agents.xksm.enc").is_file()
+                            || p.join("agents.art.enc").is_file();
+                        let imp_dir = enc_dir
+                            || p.join("manifest.txt").is_file()
+                            || p.join("agents.art").is_file();
+                        if imp_dir {
+                            list_d.push(BackupFile {
+                                name: format!("{name}/"),
+                                path: p.to_string_lossy().into_owned(),
+                                size: dir_size_bytes(&p),
+                                mode,
+                                is_dir: true,
+                                encrypted: enc_dir,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        list_d.sort_by(|a, b| b.encrypted.cmp(&a.encrypted).then_with(|| b.name.cmp(&a.name)));
+        self.decrypt_items = list_d;
+        let dpos = keep_d.and_then(|k| self.decrypt_items.iter().position(|b| b.path == k));
+        self.decrypt_state
+            .select(if self.decrypt_items.is_empty() { None } else { Some(dpos.unwrap_or(0)) });
     }
 
     fn apply_bg_result(&mut self, res: BgResult) {
@@ -935,6 +1210,13 @@ impl App {
                 self.status = match r {
                     Ok(()) => "rebuilt BM25 lex.inv inverted index cleanly".into(),
                     Err(e) => format!("lex rebuild: {e}"),
+                };
+                self.reload_snap();
+            }
+            BgResult::QuantRebuild(r) => {
+                self.status = match r {
+                    Ok(()) => "rebuilt rotated Q4 (64 B/vec) + 1-bit binary (16 B/vec) slabs".into(),
+                    Err(e) => format!("quant rebuild: {e}"),
                 };
                 self.reload_snap();
             }
@@ -1100,6 +1382,48 @@ impl App {
         self.spawn_bg("rebuilding BM25 lex.inv", move || {
             let r = Store::open(&path).and_then(|s| s.lex_rebuild());
             BgResult::LexRebuild(r)
+        });
+    }
+
+    fn trigger_quant_rebuild(&mut self) {
+        let path = self.st.path.clone();
+        self.spawn_bg("rebuilding Q4+Binary vector slabs", move || {
+            let r = Store::open(&path).and_then(|s| s.rebuild_quant());
+            BgResult::QuantRebuild(r)
+        });
+    }
+
+    fn trigger_sync_md(&mut self) {
+        let path = self.st.path.clone();
+        self.spawn_bg("syncing plain-text .md <-> DB + RAM", move || BgResult::CliOverlay {
+            title: "xksm sync-md (plain-text .md <-> Artichoke <-> RAM)".into(),
+            refresh: true,
+            res: Store::cli_sync_md(&path),
+        });
+    }
+
+    fn trigger_login_build(&mut self, force_rebuild: bool) {
+        let path = self.st.path.clone();
+        let lbl = if force_rebuild {
+            "rebuilding DB from plain-text .md + warming RAM"
+        } else {
+            "running login-build sync + RAM/L3 warmup"
+        };
+        self.spawn_bg(lbl, move || BgResult::CliOverlay {
+            title: "xksm login-build".into(),
+            refresh: true,
+            res: Store::cli_login_build(&path, force_rebuild),
+        });
+    }
+
+    fn trigger_decrypt(&mut self, from: String, to: String) {
+        let path = self.st.path.clone();
+        self.spawn_bg("decrypting CNSA 2.0 archive (ML-KEM-1024 + ChaCha20-Poly1305)", move || {
+            BgResult::CliOverlay {
+                title: format!("xksm export --decrypt -> {to}"),
+                refresh: true,
+                res: Store::cli_decrypt(&path, &from, &to),
+            }
         });
     }
 
@@ -1419,6 +1743,9 @@ impl App {
         }
         let (rt, et) = self.st.set_threads(self.config.threads, self.config.embed_threads);
         let pct = self.st.set_cache_percent(self.config.cache_percent);
+        self.st.set_cache_mb(self.config.cache_mb);
+        let _ = self.st.set_l3_budget_mb(self.config.l3_buffer_mb);
+        let _ = self.st.set_ngram_residency(&self.config.ngram_residency);
         self.config.threads = rt;
         self.config.embed_threads = et;
         self.config.cache_percent = pct;
@@ -1428,18 +1755,36 @@ impl App {
         }
         self.reload_snap();
         self.status = format!(
-            "saved {} (live threads={rt}/{et}, cache={pct}%)",
-            self.config_path
+            "saved {} (threads={rt}/{et}, RAM={} MiB, L3={} MiB, ngrams={})",
+            self.config_path, self.config.cache_mb, self.config.l3_buffer_mb, self.config.ngram_residency
         );
     }
 
-    /// poll the store's change counter; when anything was committed reload everything on screen
+    /// poll the store's change counter + real-time telemetry.bin; redraw immediately on live activity
     fn sync(&mut self, force: bool) -> bool {
         if !force && (!self.live || Instant::now() < self.next_sync) {
             return false;
         }
         let c = self.st.change_counter();
         if !force && c == self.change {
+            let tm = self.st.telemetry();
+            let sig = (
+                tm.hook_inject_total,
+                tm.scans_f16 + tm.scans_q4 + tm.scans_bin,
+                tm.ngram_embed_calls,
+                tm.recalls_total + tm.build_done + u64::from(tm.build_state),
+                tm.bytes_read_total.wrapping_add(tm.bytes_written_total),
+            );
+            if sig != self.last_telem_sig {
+                self.last_telem_sig = sig;
+                self.update_io_rates(&tm);
+                if !is_deterministic() {
+                    self.snap.host_mem = read_host_mem();
+                }
+                self.snap.telem = tm;
+                self.reload_hooks();
+                return true;
+            }
             return false;
         }
         let t0 = Instant::now();
@@ -1450,6 +1795,7 @@ impl App {
         self.reload_snap();
         self.reload_backups();
         self.reload_harness_probes();
+        self.reload_hooks();
         let selected = self
             .sess_state
             .selected()
@@ -1867,9 +2213,16 @@ fn draw(scr: &mut Screen, a: &mut App) {
             Tab::Sessions => "Enter turns/open  Left back  h harness  x forget  e export  n note  ? help",
             Tab::Recall => "/ query  E explain  m recall|words  s scope  t time  c cross  o order  h harness  Enter open  d del",
             Tab::Memories => "Enter memories/open  Left back  d delete  i import file  n note  ? help",
-            Tab::Engine => "B build model  U update fold-in  L rebuild lex.inv  P set port  T artichoke bench  ? help",
+            Tab::Engine => "Up/Down hook  Enter inspect  h filter  B build  U fold-in  Q Q4+Bin  N RAM/Disk  L lex  M sync-md  R login-build  T bench",
             Tab::Store => "V verify SHA-256+SHA3-512  W mirror rebuild  D xksm doctor  M SQLite->Artichoke migrate  ? help",
-            Tab::Backup => "b enc backup  B snapshot  g GitHub  s sync  e export  k PQ keygen  c schedule  r restore  m merge  V verify",
+            Tab::Backup => match a.backup_page {
+                BackupPage::Encrypt => {
+                    "Space/Right Page 2 (Decrypt/Import)  b enc  B snap  g GitHub  s sync  e export  k PQ  r restore  m merge  M sync-md"
+                }
+                BackupPage::DecryptImport => {
+                    "Space/Left Page 1 (Backup/Encrypt)  D/Enter decrypt  I import  r restore  G GH-restore  m merge  M sync-md  V verify"
+                }
+            },
             Tab::Harnesses => "Enter/w wire  a wire all  t test hook  u unwire  p pause  d doctor  ? help",
             Tab::Config => "Up/Down field  Left/Right or -/+ adjust  Enter edit  a auto-threads  r defaults  s save+apply  ? help",
         }
@@ -1922,6 +2275,12 @@ fn draw(scr: &mut Screen, a: &mut App) {
             &a.buf,
             a.cursor,
         ),
+        Input::DecryptSpec => draw_input(
+            scr,
+            "decrypt spec: <src.enc_path> [dest_path] (auto-uses ML-KEM-1024 / escrow key)",
+            &a.buf,
+            a.cursor,
+        ),
         Input::GithubBackup => draw_input(
             scr,
             "GitHub private backup repo (OWNER/REPO; saved to config.ini)",
@@ -1931,6 +2290,12 @@ fn draw(scr: &mut Screen, a: &mut App) {
         Input::GithubSync => draw_input(
             scr,
             "GitHub private sync repo (OWNER/REPO; saved to config.ini)",
+            &a.buf,
+            a.cursor,
+        ),
+        Input::GithubRestore => draw_input(
+            scr,
+            "GitHub encrypted restore repo (OWNER/REPO; auto-fetches private -keys escrow)",
             &a.buf,
             a.cursor,
         ),
@@ -2159,131 +2524,604 @@ fn draw_memories(scr: &mut Screen, a: &mut App, area: Rect) {
 }
 
 fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
-    let top_h = 12u16.min(area.h.saturating_sub(4));
-    let (info, cov) = area.split_v(top_h);
+    let top_h = 13u16.min(area.h.saturating_sub(8));
+    let (top_area, bot_area) = area.split_v(top_h);
+    let (tl_box, tr_box) = top_area.split_h(50);
+    let (bl_box, br_box) = bot_area.split_h(50);
+
     let e = &a.snap.engine;
+    let tm = &a.snap.telem;
+    let hm = &a.snap.host_mem;
+    let ci = a.st.cache();
     let engine_name = if e.engine.is_empty() { "artichoke-v1" } else { &e.engine };
     let simd_name = if e.simd.is_empty() { Store::simd_name() } else { e.simd.clone() };
-    let l3_ok = e.vec_slab_bytes < L3_RESIDENCY_BYTES;
     let (built, dim) = (a.snap.built, a.snap.dim);
     let growth = if built > 0 { (a.snap.total as f64 / built as f64 - 1.0) * 100.0 } else { 0.0 };
     let (rt, et) = a.snap.threads;
-    let (ar, ae) = a.snap.auto_threads;
-    let port = if a.snap.port.is_empty() {
-        "none recorded (P sets one)".to_string()
+
+    /* ---- Panel 1 (Top-Left): Memory Tiers, Host RAM, KV-Cache Safety & DB Build ---- */
+    scr.boxed(tl_box, "Memory Tiers, Host RAM & KV-Cache Safety (8MiB L3 | 256MiB RAM)", BORDER);
+    let tl = tl_box.inner();
+    let l3_cap = tm.l3_budget_bytes.max(8 * 1024 * 1024);
+    let l3_pct = if l3_cap > 0 { tm.l3_hot_q4_bytes as f64 * 100.0 / l3_cap as f64 } else { 0.0 };
+    let ram_cap = if tm.ram_limit_bytes > 0 { tm.ram_limit_bytes } else { 256 * 1024 * 1024 };
+    let ram_cache = if ci.bytes > 0 { ci.bytes as u64 } else { tm.ram_cache_bytes };
+    let ram_used = ram_cache.saturating_add(tm.ram_ngram_bytes);
+    let ram_pct = if ram_cap > 0 { ram_used as f64 * 100.0 / ram_cap as f64 } else { 0.0 };
+    let cache_total = ci.hits.saturating_add(ci.misses);
+    let cache_hr = if cache_total > 0 { ci.hits as f64 * 100.0 / cache_total as f64 } else { 0.0 };
+    let disk_total = if tm.disk_total_bytes > 0 { tm.disk_total_bytes } else { e.total_disk_bytes };
+    let l3_bar = gauge_bar(tm.l3_hot_q4_bytes, l3_cap, 12);
+    let ram_bar = gauge_bar(ram_used, ram_cap, 12);
+    let l3_ok = tm.cold_stream_q4_bytes == 0;
+    let host_ram_str = if is_deterministic() || hm.host_total_bytes == 0 {
+        "RSS # MiB | Host Avail # / # GiB".into()
     } else {
-        a.snap.port.clone()
+        format!(
+            "RSS {} | Host Avail {:.1}/{:.1} GiB",
+            fmt_mib(hm.proc_rss_bytes),
+            hm.host_avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            hm.host_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        )
+    };
+    let md_sync_ts = if tm.md_last_sync_us <= 0 {
+        "pending".into()
+    } else if is_deterministic() {
+        "##:##:##".into()
+    } else {
+        fmt_hms(tm.md_last_sync_us)
+    };
+    let port_short = if a.snap.port.is_empty() {
+        "none (P)".to_string()
+    } else {
+        Path::new(&a.snap.port)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&a.snap.port)
+            .to_string()
+    };
+    let bpct = if tm.build_total > 0 {
+        (tm.build_done as f64 * 100.0 / tm.build_total as f64).clamp(0.0, 100.0)
+    } else if tm.build_state == 2 {
+        100.0
+    } else {
+        0.0
+    };
+    let b_started = if tm.build_started_us <= 0 {
+        "never".into()
+    } else if is_deterministic() {
+        "##:##:##".into()
+    } else {
+        fmt_hms(tm.build_started_us)
+    };
+    let b_last_ms = if is_deterministic() {
+        "#ms".into()
+    } else {
+        format!("{}ms", tm.build_last_ms)
+    };
+    let b_rates = if is_deterministic() {
+        "#/s #KiB/s".into()
+    } else {
+        format!("{}/s {}", tm.build_rate_ops_s, fmt_rate_kib(tm.build_rate_kib_s as f64))
+    };
+    let b_style = match tm.build_state {
+        1 => Style::fg(YELLOW).bold(),
+        2 => Style::fg(GREEN),
+        3 => Style::fg(RED).bold(),
+        _ => Style::fg(CYAN),
     };
 
-    scr.boxed(info, "Semantic & Artichoke Engine", BORDER);
-    let i = info.inner();
-    let rows: [(&str, String, Style); 10] = [
+    let tl_rows: [(&str, String, Style); 11] = [
         (
-            "Engine / SIMD   ",
-            format!(
-                "{engine_name}   F16 VEX SIMD: {simd_name}   gen {}   schema {}",
-                e.generation,
-                a.st.schema()
-            ),
+            "Engine/SIMD   ",
+            format!("{engine_name}  {simd_name}  gen {}  th {rt}/{et}", e.generation),
             Style::fg(CYAN),
         ),
         (
-            "vectors.f16     ",
+            "L3 Hot Q4     ",
             format!(
-                "{} vecs x dim={} (stride {} u16)   {}   L3-resident (< 32 MiB): {}",
-                e.vec_count,
-                e.vec_dim,
-                e.vec_stride_u16,
-                fmt_mib(e.vec_slab_bytes),
-                if l3_ok { "YES" } else { "NO (exceeds 32 MiB)" }
+                "{l3_bar} {:5.1}%  {}/{} ({} slots)",
+                l3_pct,
+                fmt_mib(tm.l3_hot_q4_bytes),
+                fmt_mib(l3_cap),
+                tm.l3_hot_slots
             ),
             Style::fg(if l3_ok { GREEN } else { YELLOW }),
         ),
         (
-            "meta_hot.idx    ",
+            "L3 Cold NTA   ",
             format!(
-                "{}   ({} active / {} slots, {} sources)",
+                "{} non-temporal stream | stride={} (no L3 evict)",
+                fmt_mib(tm.cold_stream_q4_bytes),
+                e.vec_stride_u16
+            ),
+            Style::fg(GRAY),
+        ),
+        (
+            "Host RAM Buf  ",
+            format!("{ram_bar} {:5.1}%  {}/{}", ram_pct, fmt_mib(ram_used), fmt_mib(ram_cap)),
+            Style::fg(if ram_pct < 85.0 { GREEN } else { YELLOW }),
+        ),
+        (
+            "RAM Detail    ",
+            format!(
+                "rec {} ({}/{}, hit {:.1}%) + F16 ng {}",
+                fmt_mib(ram_cache),
+                ci.resident,
+                ci.capacity,
+                cache_hr,
+                fmt_mib(tm.ram_ngram_bytes)
+            ),
+            Style::default(),
+        ),
+        ("Host Memory   ", host_ram_str, Style::fg(CYAN)),
+        (
+            "Disk Slabs    ",
+            format!(
+                "{} UNLIM | F16 {} Q4 {} Bin {}",
+                fmt_mib(disk_total),
+                fmt_mib(tm.vec_f16_bytes.max(e.vec_slab_bytes)),
+                fmt_mib(tm.vec_q4_bytes.saturating_add(tm.vec_q4n_bytes)),
+                fmt_mib(tm.vec_bin_bytes)
+            ),
+            Style::fg(CYAN),
+        ),
+        (
+            "Core & BM25   ",
+            format!(
+                "meta {} text {} lex {} ({} tail) | {port_short}",
                 fmt_mib(e.meta_hot_bytes),
-                e.memories_active,
-                e.memories_slots,
-                e.sources_count
-            ),
-            Style::default(),
-        ),
-        (
-            "text.slab       ",
-            format!("{}   total disk: {}", fmt_mib(e.text_slab_bytes), fmt_mib(e.total_disk_bytes)),
-            Style::default(),
-        ),
-        (
-            "vocab.f16       ",
-            format!(
-                "{} words ({})   built from {} memories (dim {}, growth {:+.1} %)",
-                e.vocab_words,
-                fmt_mib(e.vocab_bytes),
-                built,
-                dim,
-                growth
-            ),
-            Style::default(),
-        ),
-        (
-            "lex.inv BM25    ",
-            format!(
-                "{}   ({} indexed slots, {} live tail slots)",
+                fmt_mib(e.text_slab_bytes),
                 fmt_mib(e.lex_bytes),
-                e.lex_indexed_slots,
                 e.lex_tail_slots
             ),
-            Style::default(),
+            Style::fg(if e.lex_tail_slots < 500 { GREEN } else { YELLOW }),
         ),
         (
-            "Worker threads  ",
+            "Plain-Text MD ",
             format!(
-                "active: recall {rt} / embed {et}   auto-detect: recall {ar} / embed {ae} (scales up to 64C/128T)"
+                "{} files ({}) | synced {} | dirty {} @{md_sync_ts}",
+                tm.md_files_total,
+                fmt_mib(tm.md_bytes_total),
+                tm.md_synced_total,
+                tm.md_dirty_count
+            ),
+            Style::fg(if tm.md_dirty_count == 0 { GREEN } else { YELLOW }),
+        ),
+        (
+            "KV-Cache Safe ",
+            format!(
+                "append-only delta | {} preserved | {} delta-skips",
+                fmt_count(tm.pteca_kv_prefix_preserved),
+                fmt_count(tm.pteca_kv_delta_skips)
             ),
             Style::fg(GREEN),
         ),
-        ("Semantic port   ", port, Style::fg(GRAY)),
         (
-            "Actions         ",
-            "B build semantic model   U update fold-in   L rebuild lex.inv   P set port   T live artichoke bench".into(),
+            "Build / Svc   ",
+            format!(
+                "{}/{}/{} {:.0}% ({}/{}) {b_rates} {b_last_ms}@{b_started} | {}",
+                build_state_label(tm.build_state),
+                build_phase_label(tm.build_phase),
+                build_trigger_label(tm.build_trigger),
+                bpct,
+                tm.build_done,
+                tm.build_total,
+                a.snap.login_svc
+            ),
+            b_style,
+        ),
+    ];
+    for (k, (head, text, st)) in tl_rows.iter().enumerate() {
+        let y = tl.y + k as u16;
+        if y >= tl.y + tl.h {
+            break;
+        }
+        let used = scr.text(tl.x, y, head, tl.w, Style::default().bold());
+        scr.text(tl.x + used, y, text, tl.w.saturating_sub(used), *st);
+    }
+
+    /* ---- Panel 2 (Top-Right): Multi-Order F16 N-Grams, Infini-Gram & Per-Token Telemetry ---- */
+    scr.boxed(tr_box, "Multi-Order F16 N-Grams, Infini-Gram & Per-Token Embeddings", BORDER);
+    let tr = tr_box.inner();
+    let ng_base = tm.ngram_base_bytes.max(64 * 1024 * 1024);
+    let ng_scale = if ng_base > 0 && tm.ngram_bytes > 0 {
+        tm.ngram_bytes as f64 / ng_base as f64
+    } else {
+        0.0
+    };
+    let ng_fill_pct = if tm.ngram_buckets > 0 {
+        tm.ngram_active_buckets as f64 * 100.0 / tm.ngram_buckets as f64
+    } else {
+        0.0
+    };
+    let ng_fill_bar = gauge_bar(tm.ngram_active_buckets, tm.ngram_buckets.max(1), 12);
+    let ng_rate = if tm.ngram_embed_calls > 0 {
+        tm.ngram_queries_enhanced as f64 * 100.0 / tm.ngram_embed_calls as f64
+    } else {
+        0.0
+    };
+    let ng_bar = gauge_bar(tm.ngram_queries_enhanced, tm.ngram_embed_calls.max(1), 12);
+    let tok_s = if tm.embed_us_total > 0 {
+        (tm.tokens_embedded_total as f64 * 1e6) / (tm.embed_us_total as f64)
+    } else {
+        0.0
+    };
+    let emb_str = if is_deterministic() {
+        "# tok/s  (# live toks | last # us)".into()
+    } else {
+        format!(
+            "{tok_s:.0} tok/s ({} live toks | last {} us)",
+            fmt_count(tm.tokens_embedded_total),
+            tm.last_embed_us
+        )
+    };
+
+    let tr_rows: [(&str, String, Style); 11] = [
+        (
+            "DB / Vocab    ",
+            format!(
+                "{} DB toks | {} vocab ({} terms, {}, built {})",
+                fmt_count(tm.db_tokens_total),
+                fmt_count(tm.vocab_tokens_total),
+                e.vocab_words,
+                fmt_mib(tm.vocab_bytes.max(e.vocab_bytes)),
+                built
+            ),
+            Style::fg(CYAN),
+        ),
+        (
+            "F16 Char NG   ",
+            format!(
+                "{} F{} (base {}, {:.1}x) {} [N] | {} char toks ({}w)",
+                fmt_mib(tm.ngram_bytes),
+                tm.ngram_precision_bits.max(16),
+                fmt_mib(ng_base),
+                ng_scale,
+                if tm.ngram_in_ram { "RAM" } else { "DISK" },
+                fmt_count(tm.ngram_tokens_total),
+                tm.ngram_trained_words
+            ),
+            Style::fg(if tm.ngram_in_ram { GREEN } else { CYAN }),
+        ),
+        (
+            "NG Buckets    ",
+            format!(
+                "{ng_fill_bar} {:5.1}% ({}/{} bkts, d={})",
+                ng_fill_pct, tm.ngram_active_buckets, tm.ngram_buckets, e.vec_dim
+            ),
+            Style::fg(if ng_fill_pct < 75.0 { GREEN } else { YELLOW }),
+        ),
+        (
+            "Bi/Tri/Quad   ",
+            format!(
+                "{} F16 | bi:{}/{} tri:{} quad:{} (uni:{})",
+                fmt_mib(tm.mgram_bytes),
+                tm.mgram_bigrams,
+                tm.vocab_bigrams,
+                tm.mgram_trigrams,
+                tm.mgram_quadgrams,
+                tm.vocab_unigrams
+            ),
+            Style::fg(GREEN),
+        ),
+        (
+            "Order Tokens  ",
+            format!(
+                "bi:{}  tri:{}  quad:{}  (strictly F16, dynamic)",
+                fmt_count(tm.bigram_tokens_total),
+                fmt_count(tm.trigram_tokens_total),
+                fmt_count(tm.quadgram_tokens_total)
+            ),
+            Style::default(),
+        ),
+        (
+            "Infini-Gram   ",
+            format!(
+                "{} | {} toks / {} docs | q:{} max_k:{}",
+                fmt_mib(tm.infini_bytes),
+                fmt_count(tm.infini_tokens_indexed),
+                tm.infini_docs_indexed,
+                fmt_count(tm.infini_queries_total),
+                tm.infini_max_match_len
+            ),
+            Style::fg(CYAN),
+        ),
+        (
+            "Per-Tok Embed ",
+            format!(
+                "INJ:{}  REC:{}  | in:{}  gen:{}",
+                fmt_count(tm.pteca_per_tok_embeds_injected),
+                fmt_count(tm.pteca_per_tok_embeds_recalled),
+                fmt_count(tm.pteca_tokens_ingested),
+                fmt_count(tm.pteca_tokens_generated)
+            ),
+            Style::fg(MAGENTA),
+        ),
+        (
+            "PTECA Hits    ",
+            format!(
+                "bi:{}  tri:{}  quad:{}  infini:{}",
+                fmt_count(tm.pteca_bi_hits),
+                fmt_count(tm.pteca_tri_hits),
+                fmt_count(tm.pteca_quad_hits),
+                fmt_count(tm.pteca_infini_hits)
+            ),
             Style::fg(YELLOW),
         ),
         (
-            "Architecture    ",
-            "count-based PPMI + randomized SVD + F16 VEX SIMD scan + native BM25 inverted index (zero SQLite)".into(),
-            Style::fg(DARK),
+            "NG Usage      ",
+            format!("{ng_bar} {:5.1}% enhanced ({}/{})", ng_rate, tm.ngram_queries_enhanced, tm.ngram_embed_calls),
+            Style::fg(GREEN),
         ),
+        (
+            "Subword Hits  ",
+            format!(
+                "word:{}  bg:{}  OOV:{}  (DB+F16 ONLY, no .md)",
+                fmt_count(tm.ngram_word_hits),
+                fmt_count(tm.ngram_bigram_hits),
+                fmt_count(tm.ngram_oov_hits)
+            ),
+            Style::fg(CYAN),
+        ),
+        ("Embed Speed   ", emb_str, Style::fg(GRAY)),
     ];
-    for (k, (head, text, st)) in rows.iter().enumerate() {
-        let y = i.y + k as u16;
-        if y >= i.y + i.h {
+    for (k, (head, text, st)) in tr_rows.iter().enumerate() {
+        let y = tr.y + k as u16;
+        if y >= tr.y + tr.h {
             break;
         }
-        let used = scr.text(i.x, y, head, i.w, Style::default().bold());
-        scr.text(i.x + used, y, text, i.w.saturating_sub(used), *st);
+        let used = scr.text(tr.x, y, head, tr.w, Style::default().bold());
+        scr.text(tr.x + used, y, text, tr.w.saturating_sub(used), *st);
     }
 
-    scr.boxed(
-        cov,
-        "Namespace vector coverage (memories without a vector have no word known to vocab.f16)",
-        BORDER,
+    /* ---- Panel 3 (Bottom-Left): Live Performance, Throughput & Recall Coherence ---- */
+    scr.boxed(bl_box, "Live Performance, Throughput, I/O Rates & Recall Coherence", BORDER);
+    let bl = bl_box.inner();
+    let total_scans = tm.scans_f16 + tm.scans_q4 + tm.scans_bin;
+    let q4_share = if total_scans > 0 { tm.scans_q4 as f64 * 100.0 / total_scans as f64 } else { 0.0 };
+    let q4_bar = gauge_bar(tm.scans_q4, total_scans.max(1), 12);
+    let eff_dim = (e.vec_dim as u64).max(128);
+    let (avg_gflops, avg_mvecs) = if tm.vec_scan_us_total > 0 {
+        let flops = (tm.vec_slots_scanned_total as f64) * (eff_dim as f64) * 2.0;
+        let gf = flops / (tm.vec_scan_us_total as f64 * 1000.0);
+        let mv = (tm.vec_slots_scanned_total as f64) / (tm.vec_scan_us_total as f64);
+        (gf, mv)
+    } else {
+        (0.0, 0.0)
+    };
+    let last_mvecs = if tm.last_scan_us > 0 && tm.last_scan_slots > 0 {
+        (tm.last_scan_slots as f64) / (tm.last_scan_us as f64)
+    } else {
+        0.0
+    };
+    let tput_str = if is_deterministic() {
+        "# GFLOP/s | # Mvec/s (last # Mvec/s, # ms)".into()
+    } else {
+        format!(
+            "{avg_gflops:.1} GFLOP/s | {avg_mvecs:.1} Mvec/s (last {last_mvecs:.1}, {:.2}ms)",
+            tm.last_scan_us as f64 / 1000.0
+        )
+    };
+    let io_str = format!(
+        "R {} ({}) | W {} ({})",
+        fmt_rate_kib(a.io_read_kib_s),
+        fmt_mib(tm.bytes_read_total),
+        fmt_rate_kib(a.io_write_kib_s),
+        fmt_mib(tm.bytes_written_total)
     );
-    let c = cov.inner();
-    if c.h == 0 {
-        return;
+    let rec_hit_pct = if tm.recalls_total > 0 {
+        tm.recalls_injected as f64 * 100.0 / tm.recalls_total as f64
+    } else {
+        0.0
+    };
+    let avg_rec_ms = if tm.recalls_total > 0 {
+        (tm.recall_us_total as f64 / tm.recalls_total as f64) / 1000.0
+    } else {
+        0.0
+    };
+    let avg_rec_chars = tm.recall_chars_total.checked_div(tm.recalls_injected).unwrap_or(0);
+    let rec_lat_str = if is_deterministic() {
+        "avg # ms  last # ms".into()
+    } else {
+        format!("avg {avg_rec_ms:.2}ms  last {:.2}ms", tm.last_recall_us as f64 / 1000.0)
+    };
+    let scan_spark = sparkline(&tm.recent_scan_us);
+    let recall_spark = sparkline(&tm.recent_recall_us);
+    let hook_spark = sparkline(&tm.recent_hook_us);
+
+    let bl_rows: [(&str, String, Style); 9] = [
+        ("Scan Tput     ", tput_str, Style::fg(GREEN)),
+        (
+            "Q4+Bin KV DB  ",
+            format!(
+                "{} | {q4_bar} {:5.1}% Q4:{} F16:{} Bin:{}",
+                if tm.quant_ready { "ACTIVE" } else { "F16(Q)" },
+                q4_share,
+                tm.scans_q4,
+                tm.scans_f16,
+                tm.scans_bin
+            ),
+            Style::fg(if tm.quant_ready { GREEN } else { YELLOW }),
+        ),
+        ("I/O Data Rate ", io_str, Style::fg(CYAN)),
+        (
+            "Recall Stats  ",
+            format!(
+                "{}/{} injected ({:.1}%) | avg {}c | {rec_lat_str}",
+                tm.recalls_injected, tm.recalls_total, rec_hit_pct, avg_rec_chars
+            ),
+            Style::fg(CYAN),
+        ),
+        (
+            "Recall Pools  ",
+            format!(
+                "verbal:{} code:{} | gate:{} mmr:{} | rescore:{}",
+                tm.recall_hits_verbal,
+                tm.recall_hits_code,
+                tm.recall_gate_drops,
+                tm.recall_mmr_drops,
+                fmt_count(tm.q4_rescores)
+            ),
+            Style::default(),
+        ),
+        (
+            "Store & Vecs  ",
+            format!(
+                "{}/{} slots | {} vecs (d={dim}) | {} src ({:+.1}%) | lex {}",
+                e.memories_active,
+                e.memories_slots,
+                e.vec_count,
+                e.sources_count,
+                growth,
+                e.lex_indexed_slots
+            ),
+            Style::default(),
+        ),
+        ("Scan Spark    ", format!("{scan_spark}  (last 32 vector scans)"), Style::fg(CYAN)),
+        ("Recall Spark  ", format!("{recall_spark}  (last 32 turn recalls)"), Style::fg(GREEN)),
+        (
+            "Hook Spark    ",
+            format!(
+                "{hook_spark}  ({} hooks, {}/{} ring, {})",
+                tm.hook_inject_total,
+                tm.hook_ring_count,
+                tm.hook_ring_cap,
+                scan_mode_label(tm.last_scan_mode)
+            ),
+            Style::fg(MAGENTA),
+        ),
+    ];
+    for (k, (head, text, st)) in bl_rows.iter().enumerate() {
+        let y = bl.y + k as u16;
+        if y >= bl.y + bl.h {
+            break;
+        }
+        let used = scr.text(bl.x, y, head, bl.w, Style::default().bold());
+        scr.text(bl.x + used, y, text, bl.w.saturating_sub(used), *st);
     }
-    let cols = [0u16, c.w * 40 / 100, c.w * 60 / 100, c.w * 80 / 100];
-    let head = ["namespace", "memories", "embedded", "coverage"];
-    for (j, h) in head.iter().enumerate() {
-        scr.text(c.x + cols[j], c.y, h, c.w / 4, Style::default().bold());
-    }
-    for (k, n) in a.nss.iter().enumerate().take(c.h.saturating_sub(1) as usize) {
-        let pct = if n.memories > 0 { n.embedded as f64 * 100.0 / n.memories as f64 } else { 0.0 };
-        let vals = [n.ns.clone(), n.memories.to_string(), n.embedded.to_string(), format!("{pct:.2} %")];
-        for (j, v) in vals.iter().enumerate() {
-            scr.text(c.x + cols[j], c.y + 1 + k as u16, v, c.w / 4, Style::default());
+
+    /* ---- Panel 4 (Bottom-Right): Unified Live Hook Injection Monitor & Payload Inspector ---- */
+    let filt_name = a.hook_filter_harness().unwrap_or("all harnesses");
+    let filt = a.filtered_hooks();
+    a.hook_state.clamp(filt.len());
+    let br_style = if a.hook_payload_focus { Style::fg(CYAN) } else { BORDER };
+
+    if a.hook_payload_focus {
+        let sel_ev = a.hook_state.selected().and_then(|i| filt.get(i));
+        let title = match sel_ev {
+            Some(ev) => format!(
+                "Hook Payload #{} ({} / {} -- {}m/{}c) [Left/Esc back]",
+                ev.seq, ev.harness, ev.event, ev.memories_injected, ev.chars_injected
+            ),
+            None => "Hook Payload Inspector [Left/Esc back]".into(),
+        };
+        scr.boxed(br_box, &title, br_style);
+        let ri = br_box.inner();
+        if let Some(ev) = sel_ev {
+            let ts = if is_deterministic() {
+                "####-##-## ##:##:##".into()
+            } else {
+                fmt_time(ev.timestamp_us)
+            };
+            let lat = if is_deterministic() {
+                "# ms".into()
+            } else {
+                format!("{:.2} ms", ev.latency_us as f64 / 1000.0)
+            };
+            let meta = format!(
+                "Harness: {}  Event: {}  Session: {}\nTime: {}  Lat: {}  Scan: {}\nInjected: {}m ({}c)  Per-Tok Emb: INJ {} / REC {}  KV-Delta Skips: {}\nMulti-Order F16: sub={} OOV={} | bi={} tri={} quad={} inf={} (k={})\nQuery: {}\n----------------------------------------------------------------\n{}",
+                ev.harness,
+                ev.event,
+                if ev.session.is_empty() { "-" } else { &ev.session },
+                ts,
+                lat,
+                scan_mode_label(ev.scan_mode),
+                ev.memories_injected,
+                ev.chars_injected,
+                ev.per_tok_injected,
+                ev.per_tok_recalled,
+                ev.kv_delta_skips,
+                ev.ngram_hits,
+                ev.oov_hits,
+                ev.bigram_hits,
+                ev.trigram_hits,
+                ev.quadgram_hits,
+                ev.infini_hits,
+                ev.infini_max_len,
+                if ev.query.is_empty() { "(empty)" } else { &ev.query },
+                if ev.payload.is_empty() {
+                    "(no context injected on this hook turn)"
+                } else {
+                    &ev.payload
+                }
+            );
+            let h_tot = paragraph_height(ri.w, &meta);
+            let max_scroll = h_tot.saturating_sub(usize::from(ri.h)).min(u16::MAX as usize) as u16;
+            if a.hook_payload_scroll > max_scroll {
+                a.hook_payload_scroll = max_scroll;
+            }
+            paragraph(scr, ri, &meta, usize::from(a.hook_payload_scroll), Style::default());
+        } else {
+            scr.text(ri.x, ri.y, "No hook event selected.", ri.w, Style::fg(GRAY));
+        }
+    } else {
+        scr.boxed(
+            br_box,
+            &format!(
+                "Live Hook Monitor [{filt_name}] ({}/{} | {} tot) [h filter, Enter inspect]",
+                filt.len(),
+                tm.hook_ring_cap,
+                tm.hook_inject_total
+            ),
+            br_style,
+        );
+        let ri = br_box.inner();
+        if filt.is_empty() {
+            scr.text(
+                ri.x,
+                ri.y,
+                "No hook injections recorded yet. Run an agent hook (agy/claude-code/omp/codex/cursor) or `xksm setup --test all`.",
+                ri.w,
+                Style::fg(GRAY),
+            );
+        } else {
+            let items: Vec<Item> = filt
+                .iter()
+                .map(|ev| {
+                    let ts = if is_deterministic() {
+                        "##:##:##".into()
+                    } else {
+                        fmt_hms(ev.timestamp_us)
+                    };
+                    let lat = if is_deterministic() {
+                        "#ms".into()
+                    } else {
+                        format!("{:.1}ms", ev.latency_us as f64 / 1000.0)
+                    };
+                    let hcol = match ev.harness.as_str() {
+                        "agy" => CYAN,
+                        "claude-code" => GREEN,
+                        "omp" => MAGENTA,
+                        "codex" => YELLOW,
+                        _ => GRAY,
+                    };
+                    vec![vec![
+                        seg(format!("#{:<4} ", ev.seq), Style::fg(DARK)),
+                        seg(format!("{ts} "), Style::fg(GRAY)),
+                        seg(format!("{:<10} ", take_chars(&ev.harness, 10)), Style::fg(hcol).bold()),
+                        seg(format!("{:<11} ", take_chars(&ev.event, 11)), Style::default()),
+                        seg(format!("{:>6} ", lat), Style::fg(YELLOW)),
+                        seg(format!("{}m/{}c ", ev.memories_injected, ev.chars_injected), Style::fg(GREEN)),
+                        seg(
+                            format!("e:{}/{} ", ev.per_tok_injected, ev.per_tok_recalled),
+                            Style::fg(MAGENTA),
+                        ),
+                        seg(one_line(&ev.query, 28), Style::default()),
+                    ]]
+                })
+                .collect();
+            list(scr, ri, &items, &mut a.hook_state, true);
         }
     }
 }
@@ -2429,13 +3267,40 @@ fn draw_store(scr: &mut Screen, a: &mut App, area: Rect) {
 }
 
 fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
-    let top_h = 11u16.min(area.h.saturating_sub(4));
-    let (info, list_area) = area.split_v(top_h);
-    scr.boxed(info, "Backup and Export -- CNSA 2.0 & GitHub Sync", BORDER);
-    let i = info.inner();
+    let (sub_bar, rest) = area.split_v(3);
+    scr.boxed(
+        sub_bar,
+        "CNSA 2.0 Backup & Recovery Suite (Left/Right or Space toggles paired pages)",
+        BORDER,
+    );
+    let sb = sub_bar.inner();
+    let enc_st = if a.backup_page == BackupPage::Encrypt {
+        Style::fg(CYAN).bold()
+    } else {
+        Style::fg(GRAY)
+    };
+    let dec_st = if a.backup_page == BackupPage::DecryptImport {
+        Style::fg(CYAN).bold()
+    } else {
+        Style::fg(GRAY)
+    };
+    let mut sx = sb.x + 1;
+    sx += scr.text(sx, sb.y, "[1] Backup & Encrypt", sb.w.saturating_sub(1), enc_st);
+    sx += scr.text(sx, sb.y, "   |   ", 7, Style::fg(DARK));
+    sx += scr.text(
+        sx,
+        sb.y,
+        "[2] Decrypt & Import",
+        sb.w.saturating_sub(sx.saturating_sub(sb.x)),
+        dec_st,
+    );
+    let hint = "   (Space / Left / Right switch page)";
+    scr.text(sx, sb.y, hint, sb.w.saturating_sub(sx.saturating_sub(sb.x)), Style::fg(DARK));
+
+    let top_h = 10u16.min(rest.h.saturating_sub(4));
+    let (info, list_area) = rest.split_v(top_h);
     let bdir = backups_dir();
     let edir = exports_dir();
-
     let pq = &a.snap.pq;
     let pq_line = if pq.has_pub && pq.has_key {
         let priv_ok = pq.key_mode & 0o077 == 0;
@@ -2470,7 +3335,7 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
     let gh_repo = a.config.github_repo.trim();
     let gh_line = if gh_repo.is_empty() {
         (
-            "GitHub repo: (not configured; press g/s to set OWNER/REPO, or edit in Tab 8 Config; xksm backup --github)".into(),
+            "GitHub repo: (not configured; press g/s/G to set OWNER/REPO, or edit in Tab 8 Config)".into(),
             Style::fg(GRAY),
         )
     } else {
@@ -2478,120 +3343,180 @@ fn draw_backup(scr: &mut Screen, a: &mut App, area: Rect) {
         let cached = pq.cached_keys.iter().any(|k| k.starts_with(&safe));
         (
             format!(
-                "GitHub repo: {gh_repo}   private key escrow: {gh_repo}-keys ({})   xksm backup --github",
-                if cached { "local cache OK" } else { "auto-provisioned on g/s" }
+                "GitHub repo: {gh_repo}   private key escrow: {gh_repo}-keys ({})",
+                if cached { "local cache OK" } else { "auto-provisioned" }
             ),
             Style::fg(CYAN),
         )
     };
 
-    let sched = if a.config.backup_schedule.is_empty() {
-        "off"
-    } else {
-        &a.config.backup_schedule
-    };
-    let sched_line = (
-        format!("Schedule: {sched} (c cycles off|hourly|daily|weekly)   backups: {bdir}   exports: {edir}"),
-        Style::default(),
-    );
-
-    let last_line = match &a.last_backup {
-        Some((p, rep)) => (
-            format!(
-                "last backup: {p} ({:.2} MB, sha256 {}, sha3 {}, {})",
-                rep.bytes as f64 / 1e6,
-                take_chars(&hex(&rep.sha256), 12),
-                take_chars(&hex(&rep.sha3_512), 12),
-                fmt_s(rep.seconds)
-            ),
-            Style::fg(GREEN),
-        ),
-        None => (
-            "last backup: none this session (b CNSA 2.0 encrypted backup, B fast live-safe snapshot)".into(),
-            Style::fg(GRAY),
-        ),
-    };
-
-    let ver_line = match &a.backup_verified {
-        Some((p, at, rep)) => {
-            let clock = if is_deterministic() { "##:##:##".into() } else { fmt_hms(*at) };
-            let bad = rep.memory_bad + rep.source_bad;
-            (
+    if a.backup_page == BackupPage::Encrypt {
+        scr.boxed(info, "Page 1: Backup & Encrypt -- ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512", BORDER);
+        let i = info.inner();
+        let sched = if a.config.backup_schedule.is_empty() {
+            "off"
+        } else {
+            &a.config.backup_schedule
+        };
+        let sched_line = (
+            format!("Schedule: {sched} (c cycles off|hourly|daily|weekly)   backups: {bdir}   exports: {edir}"),
+            Style::default(),
+        );
+        let last_line = match &a.last_backup {
+            Some((p, rep)) => (
                 format!(
-                    "backup verify {clock} ({p}): {} memories, {} sources: {} in {}",
-                    rep.memories,
-                    rep.sources,
-                    if bad == 0 { "OK" } else { "MISMATCH" },
+                    "last backup: {p} ({:.2} MB, sha256 {}, sha3 {}, {})",
+                    rep.bytes as f64 / 1e6,
+                    take_chars(&hex(&rep.sha256), 12),
+                    take_chars(&hex(&rep.sha3_512), 12),
                     fmt_s(rep.seconds)
                 ),
-                if bad == 0 { Style::fg(GREEN) } else { Style::fg(RED).bold() },
-            )
+                Style::fg(GREEN),
+            ),
+            None => (
+                "last backup: none this session (b CNSA 2.0 encrypted backup, B fast live-safe snapshot)".into(),
+                Style::fg(GRAY),
+            ),
+        };
+        let ver_line = match &a.backup_verified {
+            Some((p, at, rep)) => {
+                let clock = if is_deterministic() { "##:##:##".into() } else { fmt_hms(*at) };
+                let bad = rep.memory_bad + rep.source_bad;
+                (
+                    format!(
+                        "backup verify {clock} ({p}): {} memories, {} sources: {} in {}",
+                        rep.memories,
+                        rep.sources,
+                        if bad == 0 { "OK" } else { "MISMATCH" },
+                        fmt_s(rep.seconds)
+                    ),
+                    if bad == 0 { Style::fg(GREEN) } else { Style::fg(RED).bold() },
+                )
+            }
+            None => (
+                "backup verify: V verifies selected backup snapshot or encrypted backup directory".into(),
+                Style::fg(GRAY),
+            ),
+        };
+        let lines: [(String, Style); 8] = [
+            pq_line,
+            gh_line,
+            sched_line,
+            last_line,
+            ver_line,
+            (
+                "Backup/Encrypt: b enc local   B snapshot   g GitHub enc   s bi-dir sync   k ML-KEM-1024 keygen".into(),
+                Style::fg(CYAN),
+            ),
+            (
+                "Export/Verify:  e encrypted disk export (jsonl|md|tree|db)   V verify   X session md   Space -> Decrypt & Import".into(),
+                Style::fg(CYAN),
+            ),
+            (
+                "Crypto suite: FIPS 203 ML-KEM-1024 + ChaCha20-Poly1305 (AVX2) + FIPS 202 SHA3-512 (zero external deps)".into(),
+                Style::fg(DARK),
+            ),
+        ];
+        for (k, (txt, st)) in lines.iter().enumerate() {
+            if i.y + k as u16 >= i.y + i.h {
+                break;
+            }
+            scr.text(i.x, i.y + k as u16, txt, i.w, *st);
         }
-        None => (
-            "backup verify: V verifies selected backup snapshot or encrypted backup directory".into(),
-            Style::fg(GRAY),
-        ),
-    };
 
-    let lines: [(String, Style); 9] = [
-        pq_line,
-        gh_line,
-        sched_line,
-        last_line,
-        ver_line,
-        (
-            "Backup/Sync: b enc local   B snapshot   g GitHub enc   s bi-dir sync   k ML-KEM-1024 keygen".into(),
-            Style::fg(CYAN),
-        ),
-        (
-            "Export/Data: e disk export (jsonl|md|tree|db, enc|plain)   r restore   m merge   V verify   X session md".into(),
-            Style::fg(CYAN),
-        ),
-        (
-            "GitHub private backup: enforced-private repo + separate private <repo>-keys escrow (zero password prompts)".into(),
-            Style::fg(YELLOW),
-        ),
-        (
-            "Crypto suite: FIPS 203 ML-KEM-1024 + ChaCha20-Poly1305 (AVX2) + FIPS 202 SHA3-512 (zero external deps)".into(),
-            Style::fg(DARK),
-        ),
-    ];
-    for (k, (txt, st)) in lines.iter().enumerate() {
-        if i.y + k as u16 >= i.y + i.h {
-            break;
+        scr.boxed(
+            list_area,
+            &format!("Local backups in {bdir} ({})", a.backups.len()),
+            BORDER,
+        );
+        let items: Vec<Item> = a
+            .backups
+            .iter()
+            .map(|b| {
+                let priv_ok = b.mode & 0o077 == 0;
+                let kind = if b.encrypted {
+                    "CNSA2-ENC"
+                } else if b.is_dir {
+                    "DIR-PLAIN"
+                } else {
+                    "SNAPSHOT "
+                };
+                vec![vec![
+                    seg(format!("{:<32}", b.name), Style::fg(CYAN)),
+                    seg(format!("{kind}  "), Style::fg(if b.encrypted { GREEN } else { YELLOW })),
+                    seg(format!("{:>9.2} MB  ", b.size as f64 / 1e6), Style::default()),
+                    seg(
+                        format!("mode {:o}{}", b.mode, if priv_ok { " (private)" } else { " (CHECK PERMS)" }),
+                        Style::fg(if priv_ok { GREEN } else { RED }),
+                    ),
+                ]]
+            })
+            .collect();
+        list(scr, list_area.inner(), &items, &mut a.backup_state, true);
+    } else {
+        scr.boxed(info, "Page 2: Decrypt & Import -- Decrypt XKSMENC3 / Restore / Merge / Sync .md", BORDER);
+        let i = info.inner();
+        let lines: [(String, Style); 8] = [
+            pq_line,
+            gh_line,
+            (
+                format!("Scan dirs: exports={edir}   backups={bdir}   memory root={}", memory_root()),
+                Style::default(),
+            ),
+            (
+                "Decrypt (.enc): D / Enter decrypts selected XKSMENC3 file (ML-KEM-1024 / escrow / passphrase + SHA3-512)".into(),
+                Style::fg(GREEN),
+            ),
+            (
+                "Import Data:    I imports .md / .jsonl / .txt / .csv into live store + plain-text .md mirror".into(),
+                Style::fg(CYAN),
+            ),
+            (
+                "Restore/Merge:  r restore local backup   G restore from GitHub (-keys escrow)   m merge backup".into(),
+                Style::fg(CYAN),
+            ),
+            (
+                "Plain-Text MD:  M reconciles ~/XKS-memories/*.md <-> Artichoke DB + warms 256 MiB RAM cache".into(),
+                Style::fg(YELLOW),
+            ),
+            (
+                "Switch Back:    Space / Left returns to Page 1 (Backup & Encrypt)".into(),
+                Style::fg(DARK),
+            ),
+        ];
+        for (k, (txt, st)) in lines.iter().enumerate() {
+            if i.y + k as u16 >= i.y + i.h {
+                break;
+            }
+            scr.text(i.x, i.y + k as u16, txt, i.w, *st);
         }
-        scr.text(i.x, i.y + k as u16, txt, i.w, *st);
+
+        scr.boxed(
+            list_area,
+            &format!("Encrypted Archives & Importable Files ({})", a.decrypt_items.len()),
+            BORDER,
+        );
+        let items: Vec<Item> = a
+            .decrypt_items
+            .iter()
+            .map(|b| {
+                let kind = if b.encrypted {
+                    "XKSMENC3 "
+                } else if b.is_dir {
+                    "BACKUPDIR"
+                } else {
+                    "IMPORT   "
+                };
+                vec![vec![
+                    seg(format!("{:<34}", b.name), Style::fg(CYAN)),
+                    seg(format!("{kind}  "), Style::fg(if b.encrypted { GREEN } else { YELLOW })),
+                    seg(format!("{:>9.2} MB  ", b.size as f64 / 1e6), Style::default()),
+                    seg(b.path.clone(), Style::fg(GRAY)),
+                ]]
+            })
+            .collect();
+        list(scr, list_area.inner(), &items, &mut a.decrypt_state, true);
     }
-
-    scr.boxed(
-        list_area,
-        &format!("Local backups in {bdir} ({})", a.backups.len()),
-        BORDER,
-    );
-    let items: Vec<Item> = a
-        .backups
-        .iter()
-        .map(|b| {
-            let priv_ok = b.mode & 0o077 == 0;
-            let kind = if b.encrypted {
-                "CNSA2-ENC"
-            } else if b.is_dir {
-                "DIR-PLAIN"
-            } else {
-                "SNAPSHOT "
-            };
-            vec![vec![
-                seg(format!("{:<32}", b.name), Style::fg(CYAN)),
-                seg(format!("{kind}  "), Style::fg(if b.encrypted { GREEN } else { YELLOW })),
-                seg(format!("{:>9.2} MB  ", b.size as f64 / 1e6), Style::default()),
-                seg(
-                    format!("mode {:o}{}", b.mode, if priv_ok { " (private)" } else { " (CHECK PERMS)" }),
-                    Style::fg(if priv_ok { GREEN } else { RED }),
-                ),
-            ]]
-        })
-        .collect();
-    list(scr, list_area.inner(), &items, &mut a.backup_state, true);
 }
 
 fn draw_harnesses(scr: &mut Screen, a: &mut App, area: Rect) {
@@ -2912,16 +3837,16 @@ fn draw_confirm(scr: &mut Screen, msg: &str) {
 }
 
 const HELP: &[(&str, &str)] = &[
-    ("Views", "Tab / Shift-Tab or 1-8: Sessions, Recall, Memories, Engine, Store, Backup, Harnesses, Config"),
+    ("Views", "Tab / Shift-Tab or 1-8: Sessions, Recall, Memories, Eng+Hook, Store, Backup, Agents, Config"),
     ("Move", "Up/Down or j/k, PgUp/PgDn, Home/End; Enter opens; Left or Esc goes back"),
-    ("Global", "n add note   R reload   A live updates (200 ms poll)   h harness filter   q quit   ? help"),
+    ("Global", "n add note   r/R reload   a/A live updates (200 ms poll)   h harness filter   q quit   ? help"),
     ("1 Sessions", "Enter turns/open   Left back   x forget session   e export markdown   h harness"),
     ("2 Recall", "/ query   E explain gates   m recall|words   s scope   t time   c cross-harness   o order"),
     ("3 Memories", "Enter open namespace/memory (SHA-256 + SHA3-512)   y copy in detail   i import   d delete"),
-    ("4 Engine", "B build model   U update fold-in   L rebuild lex.inv   P set port   T artichoke bench"),
+    ("4 Eng+Hook", "Up/Down hook   Enter inspect   h filter   B build   U fold-in   Q Q4   N RAM/Disk   L lex   M sync   R rebuild"),
     ("5 Store", "V verify SHA-256+SHA3-512   W mirror rebuild   D xksm doctor   M SQLite->Artichoke wizard"),
-    ("6 Backup", "b enc backup   B snapshot   g GitHub   s sync   e export   k PQ keygen   c sched   r restore   m merge"),
-    ("7 Harnesses", "Enter/w wire selected harness   a wire all   p toggle pause   d xksm doctor"),
+    ("6 Backup", "Space/Left/Right page 1|2   b enc   B snap   D decrypt   I import   g GitHub   r/R restore   m merge   M sync-md"),
+    ("7 Harnesses", "Enter/w wire selected harness   a wire all   t test   u unwire   p toggle pause   d xksm doctor"),
     ("8 Config", "Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply"),
     ("Security", "100% local Artichoke store; ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512; mode 0600/0700 private"),
 ];
@@ -3087,7 +4012,7 @@ fn key(a: &mut App, k: Key) -> bool {
             a.tab = TABS[(i + TABS.len() - 1) % TABS.len()];
         }
         Key::Char(ch @ '1'..='8') => a.tab = TABS[(ch as u8 - b'1') as usize],
-        Key::Char('R') => {
+        Key::Char('R') if !matches!(a.tab, Tab::Engine | Tab::Backup) => {
             a.sync(true);
             a.status = "reloaded".into();
         }
@@ -3323,6 +4248,41 @@ fn accept_input(a: &mut App, which: Input, v: String) {
             }
             a.trigger_github_sync(repo);
         }
+        Input::DecryptSpec => {
+            let parts: Vec<&str> = v.split_whitespace().collect();
+            let Some(src_raw) = parts.first().copied() else {
+                a.status = "decrypt: empty source path".into();
+                return;
+            };
+            let from = expand(src_raw);
+            let to = if let Some(dst_raw) = parts.get(1) {
+                expand(dst_raw)
+            } else if let Some(stripped) = from.strip_suffix(".enc") {
+                stripped.to_string()
+            } else {
+                format!("{from}.decrypted")
+            };
+            a.trigger_decrypt(from, to);
+        }
+        Input::GithubRestore => {
+            let repo = v.trim().to_string();
+            if repo.is_empty() {
+                a.status = "GitHub restore: empty OWNER/REPO".into();
+                return;
+            }
+            a.config.github_repo = repo.clone();
+            if Store::save_config(&a.config).is_ok() {
+                a.saved_config.github_repo = repo.clone();
+            }
+            let store_path = a.st.path.clone();
+            a.spawn_bg("restoring encrypted GitHub backup (-keys escrow)", move || {
+                BgResult::CliOverlay {
+                    title: format!("xksm restore --github {repo} --merge"),
+                    refresh: true,
+                    res: Store::cli_restore(&store_path, &["--github", &repo, "--merge"]),
+                }
+            });
+        }
         Input::MigrateSrc => {
             let src = expand(v.trim());
             if src.is_empty() {
@@ -3532,14 +4492,59 @@ fn memories_key(a: &mut App, k: Key) {
 }
 
 fn engine_key(a: &mut App, k: Key) {
+    let filt_len = a.filtered_hooks().len();
+    if let Some(d) = step_of(k) {
+        if a.hook_payload_focus {
+            if d > 0 {
+                a.hook_payload_scroll = a.hook_payload_scroll.saturating_add(d.min(200) as u16);
+            } else {
+                a.hook_payload_scroll = a.hook_payload_scroll.saturating_sub((-d).min(200) as u16);
+            }
+        } else {
+            move_sel(&mut a.hook_state, filt_len, d);
+            a.hook_payload_scroll = 0;
+        }
+        return;
+    }
     match k {
+        Key::Enter | Key::Right => {
+            a.hook_payload_focus = !a.hook_payload_focus;
+        }
+        Key::Left | Key::Esc => {
+            a.hook_payload_focus = false;
+        }
+        Key::Char('h') | Key::Char('H') => {
+            a.hook_harness_ix = (a.hook_harness_ix + 1) % 6;
+            a.hook_payload_scroll = 0;
+            a.reload_hooks();
+            a.status = format!(
+                "hooks filter: {}",
+                a.hook_filter_harness().unwrap_or("all harnesses")
+            );
+        }
         Key::Char('B') | Key::Char('b') => a.trigger_build(),
         Key::Char('U') | Key::Char('u') => {
             a.embed_new("embedding fold-in pass".into());
             a.reload_ns();
             a.reload_snap();
         }
+        Key::Char('Q') => a.trigger_quant_rebuild(),
+        Key::Char('N') => {
+            let next = if a.snap.telem.ngram_in_ram { "disk" } else { "ram" };
+            match a.st.set_ngram_residency(next) {
+                Ok(()) => {
+                    a.config.ngram_residency = next.into();
+                    let _ = Store::save_config(&a.config);
+                    a.saved_config.ngram_residency = next.into();
+                    a.reload_snap();
+                    a.status = format!("F16 n-grams switched to {} residency (always IEEE-754 F16)", next.to_uppercase());
+                }
+                Err(e) => a.status = format!("ngram residency: {e}"),
+            }
+        }
         Key::Char('L') | Key::Char('l') => a.trigger_lex_rebuild(),
+        Key::Char('M') | Key::Char('m') => a.trigger_sync_md(),
+        Key::Char('R') => a.trigger_login_build(true),
         Key::Char('P') | Key::Char('p') => {
             let p = a.st.port();
             a.start_input(Input::Port, p);
@@ -3563,7 +4568,24 @@ fn store_key(a: &mut App, k: Key) {
 }
 
 fn backup_key(a: &mut App, k: Key) {
-    let len = a.backups.len();
+    match k {
+        Key::Left | Key::Right | Key::Char(' ') => {
+            a.backup_page = if a.backup_page == BackupPage::Encrypt {
+                BackupPage::DecryptImport
+            } else {
+                BackupPage::Encrypt
+            };
+            a.status = match a.backup_page {
+                BackupPage::Encrypt => "Backup Page 1: Backup & Encrypt".into(),
+                BackupPage::DecryptImport => "Backup Page 2: Decrypt & Import".into(),
+            };
+            return;
+        }
+        _ => {}
+    }
+
+    let is_dec = a.backup_page == BackupPage::DecryptImport;
+    let len = if is_dec { a.decrypt_items.len() } else { a.backups.len() };
     let nav = match k {
         Key::Down => Some(1),
         Key::Up => Some(-1),
@@ -3574,9 +4596,53 @@ fn backup_key(a: &mut App, k: Key) {
         _ => None,
     };
     if let Some(d) = nav {
-        move_sel(&mut a.backup_state, len, d);
+        if is_dec {
+            move_sel(&mut a.decrypt_state, len, d);
+        } else {
+            move_sel(&mut a.backup_state, len, d);
+        }
         return;
     }
+
+    let selected_path = if is_dec {
+        a.decrypt_state
+            .selected()
+            .and_then(|i| a.decrypt_items.get(i))
+            .map(|b| b.path.clone())
+            .unwrap_or_default()
+    } else {
+        a.backup_state
+            .selected()
+            .and_then(|i| a.backups.get(i))
+            .map(|b| b.path.clone())
+            .unwrap_or_default()
+    };
+
+    if is_dec {
+        match k {
+            Key::Enter | Key::Char('D') | Key::Char('d') => {
+                a.start_input(Input::DecryptSpec, selected_path);
+            }
+            Key::Char('I') | Key::Char('i') => {
+                a.start_input(Input::Import, selected_path);
+            }
+            Key::Char('r') | Key::Char('R') => {
+                a.start_input(Input::Restore, selected_path);
+            }
+            Key::Char('G') | Key::Char('g') => {
+                let repo = a.config.github_repo.trim().to_string();
+                a.start_input(Input::GithubRestore, repo);
+            }
+            Key::Char('m') => {
+                a.start_input(Input::Merge, selected_path);
+            }
+            Key::Char('M') => a.trigger_sync_md(),
+            Key::Char('V') | Key::Char('v') => a.trigger_verify_backup(),
+            _ => {}
+        }
+        return;
+    }
+
     match k {
         Key::Char('B') => a.trigger_backup(),
         Key::Char('b') => a.trigger_encrypted_local_backup(),
@@ -3600,26 +4666,23 @@ fn backup_key(a: &mut App, k: Key) {
         Key::Char('e') | Key::Char('E') => {
             a.start_input(Input::ExportSpec, "jsonl enc".into());
         }
+        Key::Char('D') | Key::Char('d') => {
+            a.backup_page = BackupPage::DecryptImport;
+            a.start_input(Input::DecryptSpec, selected_path);
+        }
+        Key::Char('I') | Key::Char('i') => {
+            a.backup_page = BackupPage::DecryptImport;
+            a.start_input(Input::Import, String::new());
+        }
         Key::Char('k') | Key::Char('K') => a.trigger_pq_keygen(),
         Key::Char('c') | Key::Char('C') => a.cycle_backup_schedule(),
-        Key::Char('r') => {
-            let pre = a
-                .backup_state
-                .selected()
-                .and_then(|i| a.backups.get(i))
-                .map(|b| b.path.clone())
-                .unwrap_or_default();
-            a.start_input(Input::Restore, pre);
+        Key::Char('r') | Key::Char('R') => {
+            a.start_input(Input::Restore, selected_path);
         }
-        Key::Char('M') | Key::Char('m') => {
-            let pre = a
-                .backup_state
-                .selected()
-                .and_then(|i| a.backups.get(i))
-                .map(|b| b.path.clone())
-                .unwrap_or_default();
-            a.start_input(Input::Merge, pre);
+        Key::Char('m') => {
+            a.start_input(Input::Merge, selected_path);
         }
+        Key::Char('M') => a.trigger_sync_md(),
         Key::Char('X') | Key::Char('x') => a.export_session(),
         _ => {}
     }
@@ -3731,7 +4794,7 @@ fn config_key(a: &mut App, k: Key) {
         }
         Key::Char('r') => {
             a.config = Store::default_config();
-            a.status = "reset all 17 fields to defaults (press s to save & apply)".into();
+            a.status = format!("reset all {CONFIG_FIELD_COUNT} fields to defaults (press s to save & apply)");
         }
         Key::Char('s') | Key::Char('S') => a.save_config_live(),
         _ => {}
@@ -4058,6 +5121,8 @@ mod tests {
         assert_eq!(parse_tab_name("harnesses"), Some(Tab::Harnesses));
         assert_eq!(parse_tab_name("config"), Some(Tab::Config));
         assert_eq!(parse_tab_name("8"), Some(Tab::Config));
+        assert_eq!(parse_tab_name("hooks"), Some(Tab::Engine));
+        assert_eq!(parse_tab_name("9"), Some(Tab::Engine));
         assert_eq!(parse_tab_name("bogus"), None);
     }
 
@@ -4065,5 +5130,59 @@ mod tests {
     fn eight_tab_header_fits_80_columns() {
         let compact_len: usize = TAB_NAMES.iter().map(|s| s.len()).sum::<usize>() + (TAB_NAMES.len() - 1);
         assert!(compact_len <= 78, "8-tab compact header {compact_len} exceeds 80-col inner width 78");
+    }
+
+    #[test]
+    fn no_global_vs_tab_keybind_conflicts() {
+        /* Every global single-char key with its excluded tabs */
+        let globals: &[(char, &[Tab])] = &[
+            ('q', &[]),
+            ('?', &[]),
+            ('n', &[]),
+            ('R', &[Tab::Engine, Tab::Backup]),
+            ('r', &[Tab::Backup, Tab::Config]),
+            ('A', &[Tab::Harnesses, Tab::Config]),
+            ('a', &[Tab::Harnesses, Tab::Config]),
+            ('h', &[Tab::Engine, Tab::Store, Tab::Backup, Tab::Harnesses, Tab::Config]),
+        ];
+        /* Every tab-local single-char keybind across all 8 unified tabs */
+        let tab_keys: &[(Tab, &[char])] = &[
+            (Tab::Sessions, &['x', 'e']),
+            (Tab::Recall, &['/', 'E', 'o', 'm', 's', 't', 'c', 'd']),
+            (Tab::Memories, &['d', 'i']),
+            (
+                Tab::Engine,
+                &['h', 'H', 'B', 'b', 'U', 'u', 'Q', 'N', 'L', 'l', 'M', 'm', 'R', 'P', 'p', 'T', 't'],
+            ),
+            (Tab::Store, &['V', 'v', 'W', 'w', 'D', 'd', 'M', 'm']),
+            (
+                Tab::Backup,
+                &[
+                    ' ', 'B', 'b', 'V', 'v', 'g', 'G', 's', 'S', 'e', 'E', 'D', 'd', 'I', 'i', 'k', 'K', 'c', 'C',
+                    'r', 'R', 'm', 'M', 'X', 'x',
+                ],
+            ),
+            (Tab::Harnesses, &['w', 'W', 'a', 'A', 't', 'T', 'u', 'U', 'p', 'P', 'd', 'D']),
+            (Tab::Config, &['-', '+', '=', 'a', 'A', 'r', 's', 'S']),
+        ];
+        for &(tab, locals) in tab_keys {
+            for &ch in locals {
+                for &(gch, excluded) in globals {
+                    if ch == gch {
+                        assert!(
+                            excluded.contains(&tab),
+                            "keybind conflict: global '{gch}' shadows tab-local '{ch}' on {:?}",
+                            tab
+                        );
+                    }
+                }
+            }
+        }
+        /* Verify source still guards global 'R' against Engine and Backup */
+        let src = include_str!("main.rs");
+        assert!(
+            src.contains("Key::Char('R') if !matches!(a.tab, Tab::Engine | Tab::Backup)"),
+            "global 'R' must exclude Engine and Backup tabs"
+        );
     }
 }

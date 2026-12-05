@@ -71,9 +71,8 @@ xksm_status xksm__memory_add_in_txn(xksm *x, const xksm_memory_in *in, xksm_id *
     double imp = in->importance == 0.0 ? 0.5 : in->importance;
     if (!(imp >= 0.0 && imp <= 1.0))
         return xksm__fail(x, XKSM_EINVAL, "importance must be in 0..1");
-    if (in->text_len > XKSM_MAX_TEXT)
-        return xksm__fail(x, XKSM_EINVAL, "text is %zu bytes; limit %zu", in->text_len,
-                          XKSM_MAX_TEXT);
+    if (in->text_len > (size_t)UINT32_MAX || (XKSM_MAX_TEXT && in->text_len > XKSM_MAX_TEXT))
+        return xksm__fail(x, XKSM_EINVAL, "text is %zu bytes; exceeds record width", in->text_len);
     if (!xksm__utf8_valid((const uint8_t *)in->text, in->text_len))
         return xksm__fail(x, XKSM_EINVAL, "text is not valid UTF-8");
     const char *ns = (in->ns && in->ns[0]) ? in->ns : "default";
@@ -122,8 +121,27 @@ xksm_status xksm_memory_add(xksm *x, const xksm_memory_in *in, xksm_id *id_out)
     rc = xksm__memory_add_in_txn(x, in, id_out, now);
     if (rc == XKSM_OK) {
         rc = art_commit(x->art);
-        if (rc == XKSM_OK)
+        if (rc == XKSM_OK) {
             xksm__cache_records_delta(x, 1);
+            art_telem_record_io(x->art, 0ull, (uint64_t)in->text_len);
+            /* Actively sync RAM cache with newly written memory */
+            xksm_memory warm;
+            if (xksm_memory_get(x, *id_out, &warm) == XKSM_OK)
+                xksm_memory_free(&warm);
+            /* Auto-mirror standalone memories to plain-text .md when mirror:root is active */
+            if (in->source_id == 0) {
+                const char *me = getenv("XKSM_MIRROR");
+                if (!me || strcmp(me, "0") != 0) {
+                    char mroot[4096];
+                    size_t mlen = 0;
+                    if (xksm_kv_get(x, "mirror:root", mroot, sizeof mroot - 1, &mlen) == XKSM_OK &&
+                        mlen > 0) {
+                        mroot[mlen < sizeof mroot ? mlen : sizeof mroot - 1] = 0;
+                        (void)xksm_mirror_memory(x, mroot, *id_out);
+                    }
+                }
+            }
+        }
     } else if (rc == XKSM_EXISTS) {
         (void)art_commit(x->art);
     } else {
@@ -196,6 +214,7 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *out)
             return xksm__fail(x, XKSM_ECORRUPT, "memory %lld: digest mismatch", (long long)id);
         }
         xksm__cache_put(x, out);
+        art_telem_record_io(x->art, (uint64_t)out->text_len, 0ull);
     } else if (rc != XKSM_ENOTFOUND) {
         return xksm__fail(x, rc, "memory get %lld: %s", (long long)id, art_errmsg(x->art));
     }

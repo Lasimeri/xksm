@@ -48,3 +48,18 @@ xksm_status xksm_vector_search(xksm *x, const char *model, const float *q, size_
         return xksm__fail(x, rc, "vector_search: %s", art_errmsg(x->art));
     return XKSM_OK;
 }
+
+xksm_status xksm_vector_rebuild_quant(xksm *x)
+{
+    if (!x || !x->art)
+        return XKSM_EINVAL;
+    xksm_status rc = art_vec_rebuild_quant(x->art);
+    if (rc != XKSM_OK)
+        return xksm__fail(x, rc, "vector_rebuild_quant: %s", art_errmsg(x->art));
+    return XKSM_OK;
+}
+
+int xksm_vector_has_quant(xksm *x)
+{
+    return (x && x->art) ? art_vec_has_quant(x->art) : 0;
+}

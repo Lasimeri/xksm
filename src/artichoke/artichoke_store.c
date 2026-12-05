@@ -463,13 +463,38 @@ static void close_all_models(art_db *db)
     for (uint32_t i = 0; i < db->n_models; ++i) {
         close_mmap(&db->models[i].vecs);
         close_mmap(&db->models[i].bits);
+        close_mmap(&db->models[i].q4);
+        close_mmap(&db->models[i].q4n);
+        close_mmap(&db->models[i].bin);
     }
     memset(db->models, 0, sizeof db->models);
     for (uint32_t i = 0; i < ART_MAX_MODELS; ++i) {
         db->models[i].vecs.fd = -1;
         db->models[i].bits.fd = -1;
+        db->models[i].q4.fd = -1;
+        db->models[i].q4n.fd = -1;
+        db->models[i].bin.fd = -1;
     }
     db->n_models = 0;
+}
+
+static int open_quant_slabs_writable(art_db *db, art_model_slab *ms, uint64_t slots)
+{
+    if (db->read_only)
+        return 0;
+    if (ms->q4.fd < 0)
+        ms->q4.fd = open_slab_fd(db, "vectors.q4", 0);
+    if (ms->q4n.fd < 0)
+        ms->q4n.fd = open_slab_fd(db, "vectors.q4n", 0);
+    if (ms->bin.fd < 0)
+        ms->bin.fd = open_slab_fd(db, "vectors.bin", 0);
+    if (ms->q4.fd < 0 || ms->q4n.fd < 0 || ms->bin.fd < 0)
+        return 0;
+    uint64_t n = slots ? slots : 1ull;
+    if (!art__remap(&ms->q4, n * 64ull, 1) || !art__remap(&ms->q4n, n * 4ull, 1) ||
+        !art__remap(&ms->bin, n * 16ull, 1))
+        return 0;
+    return 1;
 }
 
 static int open_model_slabs(art_db *db, uint32_t idx)
@@ -488,6 +513,36 @@ static int open_model_slabs(art_db *db, uint32_t idx)
         uint64_t need = (ms->dim > 0) ? (db->sb.mem_slot_count * (uint64_t)ms->stride_u16 * 2ull) : 0ull;
         if (!art__remap(&ms->vecs, need, !db->read_only))
             return 0;
+    }
+    if (idx == 0 && ms->dim == 128u) {
+        char pq4[4200], pq4n[4200], pbin[4200];
+        struct stat s1, s2, s3;
+        if (file_path(db, "vectors.q4", pq4, sizeof pq4) &&
+            file_path(db, "vectors.q4n", pq4n, sizeof pq4n) &&
+            file_path(db, "vectors.bin", pbin, sizeof pbin) &&
+            stat(pq4, &s1) == 0 && stat(pq4n, &s2) == 0 && stat(pbin, &s3) == 0 &&
+            s1.st_size > 0 && s2.st_size > 0 && s3.st_size > 0) {
+            if (ms->q4.fd < 0)
+                ms->q4.fd = open_slab_fd(db, "vectors.q4", db->read_only);
+            if (ms->q4n.fd < 0)
+                ms->q4n.fd = open_slab_fd(db, "vectors.q4n", db->read_only);
+            if (ms->bin.fd < 0)
+                ms->bin.fd = open_slab_fd(db, "vectors.bin", db->read_only);
+            if (ms->q4.fd >= 0 && ms->q4n.fd >= 0 && ms->bin.fd >= 0) {
+                uint64_t n = db->sb.mem_slot_count;
+                if (!art__remap(&ms->q4, n * 64ull, !db->read_only) ||
+                    !art__remap(&ms->q4n, n * 4ull, !db->read_only) ||
+                    !art__remap(&ms->bin, n * 16ull, !db->read_only)) {
+                    close_mmap(&ms->q4);
+                    close_mmap(&ms->q4n);
+                    close_mmap(&ms->bin);
+                }
+            } else {
+                close_mmap(&ms->q4);
+                close_mmap(&ms->q4n);
+                close_mmap(&ms->bin);
+            }
+        }
     }
     if (idx > 0) {
         if (ms->bits.fd < 0)
@@ -964,6 +1019,127 @@ static int64_t src_dedup_find_locked(art_db *db, const uint8_t sha[32])
 
 /* ---- remap & cross-process refresh ------------------------------------------------------ */
 
+static void free_ngram_ram_locked(art_db *db)
+{
+    free(db->ngram_ram_vecs);
+    db->ngram_ram_vecs = NULL;
+    db->ngram_ram_bytes = 0;
+    db->ngram_ram_dim = 0;
+    db->ngram_ram_stride = 0;
+    db->ngram_ram_buckets = 0;
+    db->ngram_ram_min_n = 0;
+    db->ngram_ram_max_n = 0;
+    db->ngram_ram_trained = 0;
+    free(db->mgram_ram_vecs);
+    db->mgram_ram_vecs = NULL;
+    db->mgram_ram_bytes = 0;
+}
+
+static void sync_ngram_ram_locked(art_db *db)
+{
+    free_ngram_ram_locked(db);
+    if (!db || !db->ngram_in_ram)
+        return;
+    if (db->ngrams.ptr && db->ngrams.map_len >= sizeof(art_ngram_hdr)) {
+        const art_ngram_hdr *h = (const art_ngram_hdr *)db->ngrams.ptr;
+        if (memcmp(h->magic, ART_NGRAM_MAGIC, 8) == 0 && h->version == 1u && h->dim > 0 &&
+            h->stride_u16 >= h->dim && h->n_buckets > 0 &&
+            (h->n_buckets & (h->n_buckets - 1u)) == 0 && h->min_n > 0 && h->max_n >= h->min_n) {
+            uint64_t vec_bytes =
+                (uint64_t)h->n_buckets * (uint64_t)h->stride_u16 * sizeof(uint16_t);
+            if (vec_bytes > 0 && h->vecs_off + vec_bytes <= db->ngrams.map_len) {
+                void *p = NULL;
+                if (posix_memalign(&p, 64u, (size_t)vec_bytes) == 0 && p) {
+                    memcpy(p, (const uint8_t *)db->ngrams.ptr + h->vecs_off, (size_t)vec_bytes);
+                    db->ngram_ram_vecs = (uint16_t *)p;
+                    db->ngram_ram_bytes = (size_t)vec_bytes;
+                    db->ngram_ram_dim = h->dim;
+                    db->ngram_ram_stride = h->stride_u16;
+                    db->ngram_ram_buckets = h->n_buckets;
+                    db->ngram_ram_min_n = h->min_n;
+                    db->ngram_ram_max_n = h->max_n;
+                    db->ngram_ram_trained = h->trained_words;
+                }
+            }
+        }
+    }
+    if (db->mgrams.ptr && db->mgrams.map_len >= sizeof(art_mgram_hdr)) {
+        const art_mgram_hdr *mh = (const art_mgram_hdr *)db->mgrams.ptr;
+        if (memcmp(mh->magic, ART_MGRAM_MAGIC, 8) == 0 && mh->version == 1u && mh->dim > 0 &&
+            mh->stride_u16 >= mh->dim && mh->n_entries > 0) {
+            uint64_t mv_bytes =
+                mh->n_entries * (uint64_t)mh->stride_u16 * sizeof(uint16_t);
+            if (mv_bytes > 0 && mh->vecs_off + mv_bytes <= db->mgrams.map_len) {
+                void *mp = NULL;
+                if (posix_memalign(&mp, 64u, (size_t)mv_bytes) == 0 && mp) {
+                    memcpy(mp, (const uint8_t *)db->mgrams.ptr + mh->vecs_off, (size_t)mv_bytes);
+                    db->mgram_ram_vecs = (uint16_t *)mp;
+                    db->mgram_ram_bytes = (size_t)mv_bytes;
+                }
+            }
+        }
+    }
+}
+
+static void open_telemetry_shm(art_db *db)
+{
+    if (!db)
+        return;
+    close_mmap(&db->telem);
+    char p[4200];
+    if (!file_path(db, "telemetry.bin", p, sizeof p))
+        return;
+    int wr = !db->read_only;
+    int fd = open(p, wr ? (O_RDWR | O_CREAT | O_CLOEXEC) : (O_RDONLY | O_CLOEXEC), 0600);
+    if (fd < 0)
+        return;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return;
+    }
+    uint64_t need = sizeof(art_telem_shm);
+    if ((uint64_t)st.st_size < need) {
+        if (!wr || ftruncate(fd, (off_t)need) != 0) {
+            close(fd);
+            return;
+        }
+    }
+    int prot = wr ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void *m = mmap(NULL, (size_t)need, prot, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+    db->telem.fd = fd;
+    db->telem.ptr = m;
+    db->telem.map_len = (size_t)need;
+    db->telem.file_len = need;
+    if (wr) {
+        art_telem_shm *shm = (art_telem_shm *)m;
+        if (memcmp(shm->hdr.magic, ART_TELEM_MAGIC, 8) != 0 ||
+            shm->hdr.ring_cap != XKSM_HOOK_RING_CAP ||
+            (shm->hdr.version != 1u && shm->hdr.version != 2u && shm->hdr.version != 3u)) {
+            memset(shm, 0, sizeof *shm);
+            memcpy(shm->hdr.magic, ART_TELEM_MAGIC, 8);
+            shm->hdr.version = 3u;
+            shm->hdr.ring_cap = XKSM_HOOK_RING_CAP;
+        } else if (shm->hdr.version < 3u) {
+            if (shm->hdr.version == 1u) {
+                size_t off = offsetof(art_telem_hdr, bytes_read_total);
+                memset((uint8_t *)&shm->hdr + off, 0, sizeof(art_telem_hdr) - off);
+                atomic_store_explicit(&shm->hdr.recall_hist_pos, 0u, memory_order_relaxed);
+            } else {
+                size_t off = offsetof(art_telem_hdr, pteca_tokens_ingested);
+                memset((uint8_t *)&shm->hdr + off, 0, sizeof(art_telem_hdr) - off);
+            }
+            /* Clear hook ring on v1/v2 -> v3 upgrade so shifted v3 hook_event layout is clean */
+            memset(shm->ring, 0, sizeof shm->ring);
+            shm->hdr.version = 3u;
+        }
+    }
+}
+
 static void reload_optional_mmap(art_db *db, art_mmap *m, const char *name)
 {
     close_mmap(m);
@@ -998,6 +1174,10 @@ static xksm_status reload_all_locked(art_db *db)
         !art__remap(&db->src_meta, db->sb.src_meta_slab_len, wr))
         return art__fail(db, XKSM_EIO, "artichoke: slab remap failed: %s", strerror(errno));
     reload_optional_mmap(db, &db->vocab, "vocab.f16");
+    reload_optional_mmap(db, &db->ngrams, "ngrams.f16");
+    reload_optional_mmap(db, &db->mgrams, "mgrams.f16");
+    reload_optional_mmap(db, &db->infini, "infini.idx");
+    sync_ngram_ram_locked(db);
     reload_optional_mmap(db, &db->lex, "lex.inv");
     /* Optional Phase 7 lineage.idx slab (writable on rw handles when present) */
     {
@@ -1097,11 +1277,17 @@ xksm_status art_open(const char *dir_path, int read_only, art_db **out)
     db->super_fd[0] = db->super_fd[1] = -1;
     db->meta_hot.fd = db->meta_ext.fd = db->hashes.fd = db->text.fd = -1;
     db->sources.fd = db->src_body.fd = db->src_meta.fd = -1;
-    db->vocab.fd = db->lex.fd = db->lineage.fd = -1;
+    db->vocab.fd = db->ngrams.fd = db->mgrams.fd = db->infini.fd = db->lex.fd = db->lineage.fd =
+        db->telem.fd = -1;
     db->events_fd = -1;
+    db->l3_budget_bytes = XKSM_L3_BYTES_DEFAULT;
+    db->ngram_in_ram = 1;
     for (uint32_t i = 0; i < ART_MAX_MODELS; ++i) {
         db->models[i].vecs.fd = -1;
         db->models[i].bits.fd = -1;
+        db->models[i].q4.fd = -1;
+        db->models[i].q4n.fd = -1;
+        db->models[i].bin.fd = -1;
     }
 
     if (!strcmp(dir_path, ":memory:")) {
@@ -1269,6 +1455,8 @@ xksm_status art_open(const char *dir_path, int read_only, art_db **out)
 
     /* Load slabs and metadata tables */
     xksm_status rc = reload_all_locked(db);
+    if (rc == XKSM_OK)
+        open_telemetry_shm(db);
     if (rc == XKSM_OK && !db->read_only && !found_valid) {
         /* Persist initial ns.tbl & models.tbl for brand-new DB */
         if (!save_ns_tbl(db) || !save_models_tbl(db))
@@ -1301,8 +1489,13 @@ void art_close(art_db *db)
     close_mmap(&db->src_body);
     close_mmap(&db->src_meta);
     close_mmap(&db->vocab);
+    free_ngram_ram_locked(db);
+    close_mmap(&db->ngrams);
+    close_mmap(&db->mgrams);
+    close_mmap(&db->infini);
     close_mmap(&db->lex);
     close_mmap(&db->lineage);
+    close_mmap(&db->telem);
     if (db->events_fd >= 0)
         close(db->events_fd);
     if (db->lock_fd >= 0)
@@ -1357,7 +1550,10 @@ static xksm_status flush_commit_locked(art_db *db)
         if (db->models_dirty || db->sb.vec_epoch != db->txn_saved_sb.vec_epoch) {
             for (uint32_t i = 0; i < db->n_models; ++i) {
                 if (!art__fdatasync(db->models[i].vecs.fd) ||
-                    !art__fdatasync(db->models[i].bits.fd))
+                    !art__fdatasync(db->models[i].bits.fd) ||
+                    !art__fdatasync(db->models[i].q4.fd) ||
+                    !art__fdatasync(db->models[i].q4n.fd) ||
+                    !art__fdatasync(db->models[i].bin.fd))
                     return art__fail(db, XKSM_EIO, "cannot fsync vector slab %u", i);
             }
         }
@@ -1869,6 +2065,14 @@ xksm_status art_memory_delete(art_db *db, int64_t id)
             uint64_t row_sz = (uint64_t)ms->stride_u16 * 2ull;
             if (row_off + row_sz <= ms->vecs.map_len)
                 memset((uint8_t *)ms->vecs.ptr + row_off, 0, (size_t)row_sz);
+        }
+        if (mi == 0) {
+            if (ms->q4.ptr && (slot + 1ull) * 64ull <= ms->q4.map_len)
+                memset((uint8_t *)ms->q4.ptr + slot * 64ull, 0, 64u);
+            if (ms->q4n.ptr && (slot + 1ull) * 4ull <= ms->q4n.map_len)
+                ((float *)ms->q4n.ptr)[slot] = 0.0f;
+            if (ms->bin.ptr && (slot + 1ull) * 16ull <= ms->bin.map_len)
+                memset((uint8_t *)ms->bin.ptr + slot * 16ull, 0, 16u);
         }
         if (mi > 0 && ms->bits.ptr && (slot >> 3) < ms->bits.map_len)
             ((uint8_t *)ms->bits.ptr)[slot >> 3] &= (uint8_t)~(1u << (slot & 7u));
@@ -2620,6 +2824,9 @@ static int model_ensure_locked(art_db *db, const char *model, size_t dim)
         memset(ms, 0, sizeof *ms);
         ms->vecs.fd = -1;
         ms->bits.fd = -1;
+        ms->q4.fd = -1;
+        ms->q4n.fd = -1;
+        ms->bin.fd = -1;
         snprintf(ms->name, sizeof ms->name, "%s", m);
         ms->model_id = (uint32_t)idx;
         ms->dim = (uint32_t)dim;
@@ -2661,6 +2868,14 @@ xksm_status art_vec_clear_model(art_db *db, const char *model)
         }
         if (ms->vecs.ptr && ms->vecs.map_len > 0)
             memset(ms->vecs.ptr, 0, ms->vecs.map_len);
+        if (idx == 0) {
+            if (ms->q4.ptr && ms->q4.map_len > 0)
+                memset(ms->q4.ptr, 0, ms->q4.map_len);
+            if (ms->q4n.ptr && ms->q4n.map_len > 0)
+                memset(ms->q4n.ptr, 0, ms->q4n.map_len);
+            if (ms->bin.ptr && ms->bin.map_len > 0)
+                memset(ms->bin.ptr, 0, ms->bin.map_len);
+        }
         ms->dim = 0;
         ms->stride_u16 = 0;
         ms->count = 0;
@@ -2758,6 +2973,21 @@ xksm_status art_vec_put_f32_model(art_db *db, const char *model, int64_t mem_id,
     for (size_t i = dim; i < ms->stride_u16; ++i)
         dst[i] = 0;
 
+    if (midx == 0 && dim == 128u) {
+        if (ms->q4.fd < 0 && ms->count == 0)
+            (void)open_quant_slabs_writable(db, ms, slot + 1ull);
+        if (ms->q4.fd >= 0 && ms->q4n.fd >= 0 && ms->bin.fd >= 0 &&
+            art__remap(&ms->q4, (slot + 1ull) * 64ull, 1) &&
+            art__remap(&ms->q4n, (slot + 1ull) * 4ull, 1) &&
+            art__remap(&ms->bin, (slot + 1ull) * 16ull, 1)) {
+            float v_unit[128];
+            art_f16_to_f32_vec(dst, v_unit, 128u);
+            art_quant_encode_128(v_unit, (uint64_t *)ms->bin.ptr + slot * 2ull,
+                                 (uint8_t *)ms->q4.ptr + slot * 64ull,
+                                 (float *)ms->q4n.ptr + slot);
+        }
+    }
+
     int already = slot_has_vec_model(db, midx, slot);
     if (midx == 0) {
         mh[slot].has_vec = 1;
@@ -2817,6 +3047,77 @@ xksm_status art_vec_get_f32(art_db *db, int64_t mem_id, float *out, size_t dim)
     return art_vec_get_f32_model(db, NULL, mem_id, out, dim);
 }
 
+int art_vec_has_quant(art_db *db)
+{
+    if (!db)
+        return 0;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    int ok = 0;
+    if (db->n_models > 0) {
+        const art_model_slab *ms = &db->models[0];
+        uint64_t n = db->sb.mem_slot_count;
+        ok = (ms->dim == 128u && ms->q4.ptr && ms->q4n.ptr && ms->bin.ptr &&
+              ms->q4.map_len >= n * 64ull && ms->q4n.map_len >= n * 4ull &&
+              ms->bin.map_len >= n * 16ull);
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return ok;
+}
+
+xksm_status art_vec_rebuild_quant(art_db *db)
+{
+    if (!db)
+        return XKSM_EINVAL;
+    int auto_txn = 0;
+    xksm_status rc = write_enter(db, &auto_txn);
+    if (rc != XKSM_OK)
+        return rc;
+    if (db->n_models == 0 || db->models[0].dim != 128u || !db->models[0].vecs.ptr ||
+        !db->meta_hot.ptr) {
+        return write_leave(db, auto_txn, XKSM_OK);
+    }
+    art_model_slab *ms = &db->models[0];
+    uint64_t max_rows = (ms->stride_u16 > 0)
+                            ? (ms->vecs.map_len / ((uint64_t)ms->stride_u16 * 2ull))
+                            : 0ull;
+    uint64_t n_slots = db->sb.mem_slot_count;
+    if (n_slots > max_rows)
+        n_slots = max_rows;
+    if (n_slots == 0)
+        return write_leave(db, auto_txn, XKSM_OK);
+    if (!open_quant_slabs_writable(db, ms, n_slots))
+        return write_leave(db, auto_txn,
+                           art__fail(db, XKSM_EIO, "cannot open/remap Q4+Binary slabs"));
+
+    const art_meta_hot *mh = (const art_meta_hot *)db->meta_hot.ptr;
+    const uint16_t *vecs = (const uint16_t *)ms->vecs.ptr;
+    uint8_t *q4 = (uint8_t *)ms->q4.ptr;
+    float *q4n = (float *)ms->q4n.ptr;
+    uint64_t *bin = (uint64_t *)ms->bin.ptr;
+    size_t stride = ms->stride_u16;
+
+    for (uint64_t s = 0; s < n_slots; ++s) {
+        if (mh[s].id > 0 && mh[s].has_vec) {
+            float v_unit[128];
+            art_f16_to_f32_vec(vecs + s * stride, v_unit, 128u);
+            art_quant_encode_128(v_unit, bin + s * 2ull, q4 + s * 64ull, q4n + s);
+        } else {
+            memset(q4 + s * 64ull, 0, 64u);
+            q4n[s] = 0.0f;
+            bin[s * 2ull] = 0;
+            bin[s * 2ull + 1ull] = 0;
+        }
+    }
+    db->sb.vec_epoch++;
+    db->txn_dirty = 1;
+    return write_leave(db, auto_txn, XKSM_OK);
+}
+
 /* Min-heap of size <= K for top-K (higher score better; ties broken by smaller id) */
 typedef struct topk_item {
     float score;
@@ -2869,10 +3170,20 @@ typedef struct vec_scan_job {
     uint64_t lin_slots;
     const uint16_t *vecs;
     const uint8_t *bits; /* NULL for model 0 */
+    const uint8_t *q4;   /* 64 B/slot rotated Q4 (model 0, D=128) */
+    const float *q4n;    /* 4 B/slot 1/||c|| */
+    const uint64_t *bin; /* 16 B/slot 1-bit sign code */
     uint64_t n_slots;
     size_t dim;
     size_t stride_u16;
     const float *q_unit;
+    uint64_t q_bin[2];
+    int8_t qe[64];
+    int8_t qo[64];
+    int32_t q_bias;
+    size_t q4_cand_k;
+    size_t bin_cand_k;
+    uint64_t l3_hot_start; /* slots >= l3_hot_start stay strictly inside l3_budget_bytes (8 MiB) */
     uint32_t target_ns;
     int filter_ns;
     uint32_t categories;
@@ -2975,6 +3286,127 @@ static void vec_scan_worker(void *arg, unsigned w, unsigned nw)
     j->counts[w] = count;
 }
 
+/* Stage 1: Orthogonal-Rotated Q4 (64 B/vec = 1 cache line, AVX2 vpmaddubsw) ->
+ * Stage 2: Exact F16 rescore of top-cand_k candidates (0.000000 cosine error). */
+static void vec_scan_q4_worker(void *arg, unsigned w, unsigned nw)
+{
+    vec_scan_job *j = (vec_scan_job *)arg;
+    uint64_t start = (j->n_slots * (uint64_t)w) / (uint64_t)nw;
+    uint64_t end = (j->n_slots * (uint64_t)(w + 1u)) / (uint64_t)nw;
+    topk_item *heap = j->heaps + (size_t)w * j->limit;
+    size_t count = 0;
+
+    const art_meta_hot *mh = j->mh;
+    const art_lineage_rec *lin = j->lin;
+    const uint64_t lin_slots = j->lin_slots;
+    const uint16_t *vecs = j->vecs;
+    const uint8_t *q4 = j->q4;
+    const float *q4n = j->q4n;
+    const size_t stride = j->stride_u16;
+    const float *q = j->q_unit;
+
+    size_t cand_k = j->q4_cand_k;
+    if (cand_k > 1024u)
+        cand_k = 1024u;
+    topk_item cand[1024];
+    size_t ncand = 0;
+
+    const uint64_t hot_start = j->l3_hot_start;
+    for (uint64_t s = start; s < end; ++s) {
+        if (!row_matches(&mh[s], lin, lin_slots, NULL, s, j->filter_ns, j->target_ns,
+                         j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us))
+            continue;
+        if (s + 4ull < end) {
+            /* Strict 8 MiB L3 buffer enforcement: cold historical slots stream with NTA
+             * (locality 0) so they never evict the <=8 MiB hot working set (locality 3). */
+            if (s >= hot_start)
+                __builtin_prefetch(q4 + ((s + 4ull) << 6), 0, 3);
+            else
+                __builtin_prefetch(q4 + ((s + 4ull) << 6), 0, 0);
+        }
+        float invn = q4n[s];
+        if (__builtin_expect(invn > 0.0f, 1)) {
+            int32_t raw = art_dot_q4_128_raw(q4 + (s << 6), j->qe, j->qo, j->q_bias);
+            topk_push(cand, &ncand, cand_k, (float)raw * invn, (int64_t)s);
+        } else {
+            float exact = art_dot_f16_f32(vecs + s * stride, q, 128u);
+            topk_push(heap, &count, j->limit, exact, mh[s].id);
+        }
+    }
+
+    for (size_t i = 0; i < ncand; ++i) {
+        uint64_t s = (uint64_t)cand[i].id;
+        float exact = art_dot_f16_f32(vecs + s * stride, q, 128u);
+        topk_push(heap, &count, j->limit, exact, mh[s].id);
+    }
+    j->counts[w] = count;
+}
+
+/* 3-Stage Ultra-Scale Cascade (>500k slots where Q4 exceeds 32 MiB L3):
+ * Stage 1: 1-bit Binary Hamming (16 B/vec, popcntll) -> top bin_cand_k
+ * Stage 2: Rotated Q4 (64 B/vec, vpmaddubsw)         -> top q4_cand_k
+ * Stage 3: Exact F16 rescore                         -> top limit */
+static void vec_scan_bin_q4_worker(void *arg, unsigned w, unsigned nw)
+{
+    vec_scan_job *j = (vec_scan_job *)arg;
+    size_t bin_k = j->bin_cand_k;
+    if (bin_k > 4096u)
+        bin_k = 4096u;
+    topk_item *bcand = malloc(bin_k * sizeof *bcand);
+    if (!bcand) {
+        vec_scan_q4_worker(arg, w, nw);
+        return;
+    }
+
+    uint64_t start = (j->n_slots * (uint64_t)w) / (uint64_t)nw;
+    uint64_t end = (j->n_slots * (uint64_t)(w + 1u)) / (uint64_t)nw;
+    topk_item *heap = j->heaps + (size_t)w * j->limit;
+    size_t count = 0;
+
+    const art_meta_hot *mh = j->mh;
+    const art_lineage_rec *lin = j->lin;
+    const uint64_t lin_slots = j->lin_slots;
+    const uint16_t *vecs = j->vecs;
+    const uint8_t *q4 = j->q4;
+    const float *q4n = j->q4n;
+    const uint64_t *bin = j->bin;
+    const size_t stride = j->stride_u16;
+    const float *q = j->q_unit;
+
+    size_t nbcand = 0;
+    for (uint64_t s = start; s < end; ++s) {
+        if (!row_matches(&mh[s], lin, lin_slots, NULL, s, j->filter_ns, j->target_ns,
+                         j->categories, j->after_us, j->before_us, j->as_of_us, j->now_us))
+            continue;
+        if (__builtin_expect(q4n[s] <= 0.0f, 0)) {
+            float exact = art_dot_f16_f32(vecs + s * stride, q, 128u);
+            topk_push(heap, &count, j->limit, exact, mh[s].id);
+            continue;
+        }
+        int hd = art_hamming_128(j->q_bin, bin + s * 2ull);
+        topk_push(bcand, &nbcand, bin_k, (float)(128 - 2 * hd), (int64_t)s);
+    }
+
+    size_t cand_k = j->q4_cand_k;
+    if (cand_k > 1024u)
+        cand_k = 1024u;
+    topk_item qcand[1024];
+    size_t nqcand = 0;
+    for (size_t i = 0; i < nbcand; ++i) {
+        uint64_t s = (uint64_t)bcand[i].id;
+        int32_t raw = art_dot_q4_128_raw(q4 + (s << 6), j->qe, j->qo, j->q_bias);
+        topk_push(qcand, &nqcand, cand_k, (float)raw * q4n[s], (int64_t)s);
+    }
+    free(bcand);
+
+    for (size_t i = 0; i < nqcand; ++i) {
+        uint64_t s = (uint64_t)qcand[i].id;
+        float exact = art_dot_f16_f32(vecs + s * stride, q, 128u);
+        topk_push(heap, &count, j->limit, exact, mh[s].id);
+    }
+    j->counts[w] = count;
+}
+
 static int topk_cmp_desc(const void *a, const void *b)
 {
     const topk_item *x = a, *y = b;
@@ -3070,16 +3502,65 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
     }
 
     uint64_t lin_slots = db->lineage.ptr ? (db->lineage.map_len / sizeof(art_lineage_rec)) : 0ull;
+    int force_f16 = getenv("XKSM_FORCE_F16") != NULL;
+    int force_q4 = getenv("XKSM_FORCE_Q4") != NULL;
+    int force_bin = getenv("XKSM_FORCE_BIN") != NULL;
+    int have_q4 = (midx == 0 && dim == 128u && ms->q4.ptr && ms->q4n.ptr &&
+                   ms->q4.map_len >= n_slots * 64ull && ms->q4n.map_len >= n_slots * 4ull);
+    int have_bin = (have_q4 && ms->bin.ptr && ms->bin.map_len >= n_slots * 16ull);
+    int has_avx2 = (art_simd_detect() == ART_SIMD_AVX2_FMA_F16C);
+    /* Adaptive dispatch: use F16 directly wherever it outperforms Q4 (small stores <8192 slots,
+     * non-AVX2 CPUs, dim!=128, wide top-K >512, or XKSM_FORCE_F16). Always exact-rescore top-K
+     * against vectors.f16 when Q4 or Binary pre-filtering runs. */
+    int scan_mode = 0; /* 0 = F16 direct, 1 = Q4 -> F16, 2 = Binary -> Q4 -> F16 */
+    if (!force_f16 && have_q4 && has_avx2 && limit <= 512u) {
+        if (force_bin && have_bin)
+            scan_mode = 2;
+        else if (force_q4)
+            scan_mode = 1;
+        else if (n_slots > 500000ull && have_bin)
+            scan_mode = 2;
+        else if (n_slots >= 8192ull)
+            scan_mode = 1;
+    }
+
+    size_t q4_cand_k = limit * 4u;
+    size_t min_q4_w = (512u + (size_t)nw - 1u) / (size_t)nw;
+    if (min_q4_w < 128u)
+        min_q4_w = 128u;
+    if (q4_cand_k < min_q4_w)
+        q4_cand_k = min_q4_w;
+    if (q4_cand_k > 1024u)
+        q4_cand_k = 1024u;
+    size_t bin_cand_k = limit * 32u;
+    size_t min_bin_w = (2048u + (size_t)nw - 1u) / (size_t)nw;
+    if (min_bin_w < 1024u)
+        min_bin_w = 1024u;
+    if (bin_cand_k < min_bin_w)
+        bin_cand_k = min_bin_w;
+    if (bin_cand_k > 4096u)
+        bin_cand_k = 4096u;
+
+    uint64_t l3_bytes = db->l3_budget_bytes ? db->l3_budget_bytes : XKSM_L3_BYTES_DEFAULT;
+    uint64_t l3_hot_slots = l3_bytes / 68ull; /* 64 B Q4 + 4 B Q4n = 68 B/slot */
+    uint64_t l3_hot_start = (n_slots > l3_hot_slots) ? (n_slots - l3_hot_slots) : 0ull;
+
     vec_scan_job job = {
         .mh = (const art_meta_hot *)db->meta_hot.ptr,
         .lin = (const art_lineage_rec *)db->lineage.ptr,
         .lin_slots = lin_slots,
         .vecs = (const uint16_t *)ms->vecs.ptr,
         .bits = (midx > 0) ? (const uint8_t *)ms->bits.ptr : NULL,
+        .q4 = have_q4 ? (const uint8_t *)ms->q4.ptr : NULL,
+        .q4n = have_q4 ? (const float *)ms->q4n.ptr : NULL,
+        .bin = have_bin ? (const uint64_t *)ms->bin.ptr : NULL,
         .n_slots = n_slots,
         .dim = dim,
         .stride_u16 = ms->stride_u16,
         .q_unit = q_unit,
+        .q4_cand_k = q4_cand_k,
+        .bin_cand_k = bin_cand_k,
+        .l3_hot_start = l3_hot_start,
         .target_ns = target_ns,
         .filter_ns = filter_ns,
         .categories = f.categories,
@@ -3091,11 +3572,27 @@ xksm_status art_vec_scan_f16(art_db *db, const float *q_f32, size_t dim, const a
         .heaps = heaps,
         .counts = counts,
     };
+    if (scan_mode > 0)
+        art_quant_prep_query_128(q_unit, job.q_bin, job.qe, job.qo, &job.q_bias);
 
+    double t_scan0 = now_s();
+    void (*worker)(void *, unsigned, unsigned) =
+        (scan_mode == 2) ? vec_scan_bin_q4_worker
+                         : ((scan_mode == 1) ? vec_scan_q4_worker : vec_scan_worker);
     if (nw > 1u && f.pool)
-        xksm__pool_run(f.pool, vec_scan_worker, &job);
+        xksm__pool_run(f.pool, worker, &job);
     else
-        vec_scan_worker(&job, 0, 1);
+        worker(&job, 0, 1);
+    uint64_t scan_us = (uint64_t)((now_s() - t_scan0) * 1e6);
+    uint64_t rescores = (scan_mode > 0) ? ((uint64_t)nw * (uint64_t)q4_cand_k) : 0ull;
+    if (rescores > n_slots)
+        rescores = n_slots;
+    uint64_t bytes_scanned =
+        (scan_mode == 1) ? ((uint64_t)n_slots * 68ull + rescores * (uint64_t)dim * 2ull)
+        : (scan_mode == 2) ? ((uint64_t)n_slots * 16ull + rescores * (uint64_t)dim * 2ull)
+                           : ((uint64_t)n_slots * (uint64_t)dim * 2ull);
+    art_telem_record_scan(db, (uint32_t)scan_mode, (uint64_t)n_slots, rescores, bytes_scanned,
+                          scan_us);
 
     pthread_rwlock_unlock(&db->rwlock);
     free(q_unit);
@@ -3375,6 +3872,946 @@ size_t art_vocab_dim(art_db *db)
 {
     art_vocab_meta m;
     return art_vocab_get_meta(db, &m, NULL, 0) ? (size_t)m.dim : 0u;
+}
+
+/* ---- zero-copy mmap F16 character subword n-gram table (ngrams.f16) --------------------- */
+
+uint32_t art_ngram_bucket(const char *s, size_t len, uint32_t mask)
+{
+    uint64_t h = fnv64(s, len);
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 33;
+    return (uint32_t)h & mask;
+}
+
+static const art_ngram_hdr *ngram_hdr_locked(const art_db *db)
+{
+    if (!db || !db->ngrams.ptr || db->ngrams.map_len < sizeof(art_ngram_hdr))
+        return NULL;
+    const art_ngram_hdr *h = (const art_ngram_hdr *)db->ngrams.ptr;
+    if (memcmp(h->magic, ART_NGRAM_MAGIC, 8) != 0 || h->version != 1u || h->dim == 0 ||
+        h->stride_u16 < h->dim || h->n_buckets == 0 || (h->n_buckets & (h->n_buckets - 1u)) != 0 ||
+        h->min_n == 0 || h->max_n < h->min_n)
+        return NULL;
+    uint64_t need = h->vecs_off + (uint64_t)h->n_buckets * (uint64_t)h->stride_u16 * 2ull;
+    if (need > db->ngrams.map_len)
+        return NULL;
+    return h;
+}
+
+xksm_status art_ngrams_write(art_db *db, uint32_t dim, uint32_t nbuckets, uint32_t min_n,
+                             uint32_t max_n, uint64_t trained_words, uint64_t active_buckets,
+                             uint64_t total_ngram_tokens, const float *vecs)
+{
+    if (!db || dim == 0 || nbuckets == 0 || (nbuckets & (nbuckets - 1u)) != 0 || min_n == 0 ||
+        max_n < min_n || !vecs)
+        return XKSM_EINVAL;
+    int auto_txn = 0;
+    xksm_status rc = write_enter(db, &auto_txn);
+    if (rc != XKSM_OK)
+        return rc;
+
+    uint32_t stride = stride_for_dim(dim);
+    uint64_t vecs_off = align_up_64(sizeof(art_ngram_hdr));
+    uint64_t total_sz = vecs_off + (uint64_t)nbuckets * (uint64_t)stride * sizeof(uint16_t);
+    uint8_t *buf = calloc(1, (size_t)total_sz);
+    if (!buf)
+        return write_leave(db, auto_txn, XKSM_ENOMEM);
+
+    art_ngram_hdr *hdr = (art_ngram_hdr *)buf;
+    memcpy(hdr->magic, ART_NGRAM_MAGIC, 8);
+    hdr->version = 1u;
+    hdr->dim = dim;
+    hdr->stride_u16 = stride;
+    hdr->n_buckets = nbuckets;
+    hdr->min_n = min_n;
+    hdr->max_n = max_n;
+    hdr->vecs_off = vecs_off;
+    hdr->trained_words = trained_words;
+    hdr->active_buckets = active_buckets;
+    hdr->total_ngram_tokens = total_ngram_tokens;
+
+    uint16_t *vptr = (uint16_t *)(buf + vecs_off);
+    for (uint32_t b = 0; b < nbuckets; ++b) {
+        art_f32_to_f16_vec(vecs + (size_t)b * (size_t)dim,
+                           vptr + (uint64_t)b * (uint64_t)stride, dim, 0);
+    }
+
+    char p[4200];
+    int ok = file_path(db, "ngrams.f16", p, sizeof p) &&
+             art__write_file_atomic(p, buf, (size_t)total_sz);
+    free(buf);
+    if (!ok)
+        return write_leave(db, auto_txn, art__fail(db, XKSM_EIO, "cannot write ngrams.f16"));
+
+    reload_optional_mmap(db, &db->ngrams, "ngrams.f16");
+    sync_ngram_ram_locked(db);
+    db->txn_dirty = 1;
+    return write_leave(db, auto_txn, XKSM_OK);
+}
+
+int art_ngrams_has(art_db *db, uint32_t *dim_out, uint32_t *nbuckets_out, uint32_t *min_n_out,
+                   uint32_t *max_n_out)
+{
+    if (!db)
+        return 0;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    const art_ngram_hdr *h = ngram_hdr_locked(db);
+    int ok = h != NULL;
+    if (ok) {
+        if (dim_out)
+            *dim_out = h->dim;
+        if (nbuckets_out)
+            *nbuckets_out = h->n_buckets;
+        if (min_n_out)
+            *min_n_out = h->min_n;
+        if (max_n_out)
+            *max_n_out = h->max_n;
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return ok;
+}
+
+int art_ngrams_embed_word(art_db *db, const char *word, size_t wlen, float *out, size_t dim)
+{
+    if (!db || !word || wlen == 0 || !out || dim == 0)
+        return 0;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    const uint16_t *vbase = NULL;
+    uint32_t mask = 0, min_n = 0, max_n = 0;
+    size_t stride = 0;
+    if (db->ngram_in_ram && db->ngram_ram_vecs && db->ngram_ram_dim == dim) {
+        vbase = db->ngram_ram_vecs;
+        mask = db->ngram_ram_buckets - 1u;
+        stride = db->ngram_ram_stride;
+        min_n = db->ngram_ram_min_n;
+        max_n = db->ngram_ram_max_n;
+    } else {
+        const art_ngram_hdr *h = ngram_hdr_locked(db);
+        if (!h || h->dim != dim) {
+            if (need_lock)
+                pthread_rwlock_unlock(&db->rwlock);
+            return 0;
+        }
+        vbase = (const uint16_t *)((const uint8_t *)db->ngrams.ptr + h->vecs_off);
+        mask = h->n_buckets - 1u;
+        stride = h->stride_u16;
+        min_n = h->min_n;
+        max_n = h->max_n;
+    }
+
+    char buf[160];
+    size_t clen = wlen > 156u ? 156u : wlen;
+    buf[0] = '<';
+    memcpy(buf + 1, word, clen);
+    buf[clen + 1u] = '>';
+    size_t blen = clen + 2u;
+
+    memset(out, 0, dim * sizeof(float));
+    float tmp_stack[512];
+    float *tmp = (dim <= 512u) ? tmp_stack : malloc(dim * sizeof(float));
+    if (!tmp) {
+        if (need_lock)
+            pthread_rwlock_unlock(&db->rwlock);
+        return 0;
+    }
+
+    uint32_t total_ng = 0, active_hits = 0;
+
+    for (uint32_t n = min_n; n <= max_n && n <= blen; ++n) {
+        for (size_t i = 0; i + n <= blen; ++i) {
+            total_ng++;
+            uint32_t b = art_ngram_bucket(buf + i, n, mask);
+            art_f16_to_f32_vec(vbase + (uint64_t)b * stride, tmp, dim);
+            double rn2 = 0.0;
+            for (size_t d = 0; d < dim; ++d)
+                rn2 += (double)tmp[d] * (double)tmp[d];
+            if (rn2 > 1e-8) {
+                for (size_t d = 0; d < dim; ++d)
+                    out[d] += tmp[d];
+                active_hits++;
+            }
+        }
+    }
+    if (tmp != tmp_stack)
+        free(tmp);
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+
+    /* Require genuine subword overlap (>=2 trained n-grams and >=25% coverage) so random
+     * hash collisions on unrelated strings cannot fabricate bogus OOV vectors. */
+    if (active_hits < 2u || active_hits * 4u < total_ng)
+        return 0;
+    float inv = 1.0f / (float)active_hits;
+    double n2 = 0.0;
+    for (size_t d = 0; d < dim; ++d) {
+        out[d] *= inv;
+        n2 += (double)out[d] * (double)out[d];
+    }
+    return isfinite(n2) && n2 > 1e-12;
+}
+
+xksm_status art_ngrams_set_ram(art_db *db, int in_ram)
+{
+    if (!db)
+        return XKSM_EINVAL;
+    pthread_rwlock_wrlock(&db->rwlock);
+    db->ngram_in_ram = in_ram ? 1 : 0;
+    sync_ngram_ram_locked(db);
+    pthread_rwlock_unlock(&db->rwlock);
+    return XKSM_OK;
+}
+
+int art_ngrams_in_ram(const art_db *db)
+{
+    return db ? db->ngram_in_ram : 0;
+}
+
+size_t art_ngrams_ram_bytes(const art_db *db)
+{
+    return db ? (db->ngram_ram_bytes + db->mgram_ram_bytes) : 0u;
+}
+
+/* ---- zero-copy mmap F16 multi-order word n-grams (mgrams.f16: bi/tri/quad) -------------- */
+
+static inline uint64_t splitmix64_step(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ull;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+
+void art_mgram_hash_tokens(uint8_t order, const char *const *toks, const size_t *lens,
+                           uint64_t *h1_out, uint64_t *h2_out)
+{
+    uint64_t h1 = 14695981039346656037ull ^ ((uint64_t)order * 0x9e3779b97f4a7c15ull);
+    uint64_t h2 = 0x6a09e667f3bcc908ull ^ ((uint64_t)order * 0xbb67ae8584caa73bull);
+    for (uint8_t k = 0; k < order; ++k) {
+        const uint8_t *p = (const uint8_t *)toks[k];
+        size_t n = lens[k];
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t c = p[i];
+            if (c >= 'A' && c <= 'Z')
+                c = (uint8_t)(c + ('a' - 'A'));
+            h1 ^= c;
+            h1 *= 1099511628211ull;
+            h2 = (h2 * 1315423911ull) ^ ((uint64_t)c + 0x9e3779b9ull + (h2 << 6) + (h2 >> 2));
+        }
+        h1 ^= 0x1fu;
+        h1 *= 1099511628211ull;
+        h2 = splitmix64_step(h2 ^ ((uint64_t)n << 8) ^ (uint64_t)k);
+    }
+    h1 = splitmix64_step(h1);
+    h2 = splitmix64_step(h2 ^ 0xa54ff53a5f1d36f1ull);
+    if (h1 == 0)
+        h1 = 1ull;
+    if (h2 == 0)
+        h2 = 1ull;
+    if (h1_out)
+        *h1_out = h1;
+    if (h2_out)
+        *h2_out = h2;
+}
+
+static const art_mgram_hdr *mgram_hdr_locked(const art_db *db)
+{
+    if (!db || !db->mgrams.ptr || db->mgrams.map_len < sizeof(art_mgram_hdr))
+        return NULL;
+    const art_mgram_hdr *h = (const art_mgram_hdr *)db->mgrams.ptr;
+    if (memcmp(h->magic, ART_MGRAM_MAGIC, 8) != 0 || h->version != 1u || h->dim == 0 ||
+        h->stride_u16 < h->dim || h->hash_cap == 0 || (h->hash_cap & (h->hash_cap - 1u)) != 0)
+        return NULL;
+    uint64_t end_e = h->entries_off + h->n_entries * sizeof(art_mgram_item);
+    uint64_t end_v = h->vecs_off + h->n_entries * (uint64_t)h->stride_u16 * sizeof(uint16_t);
+    uint64_t end_h = h->hash_off + h->hash_cap * sizeof(uint32_t);
+    if (end_e > db->mgrams.map_len || end_v > db->mgrams.map_len || end_h > db->mgrams.map_len)
+        return NULL;
+    return h;
+}
+
+xksm_status art_mgrams_write(art_db *db, uint32_t dim, const art_mgram_item *items, size_t n_items,
+                             const float *vecs)
+{
+    if (!db || dim == 0 || (n_items > 0 && (!items || !vecs)))
+        return XKSM_EINVAL;
+    int auto_txn = 0;
+    xksm_status rc = write_enter(db, &auto_txn);
+    if (rc != XKSM_OK)
+        return rc;
+
+    uint32_t stride = stride_for_dim(dim);
+    uint64_t hash_cap = 16ull;
+    while (hash_cap < (uint64_t)n_items * 2ull + 8ull)
+        hash_cap <<= 1;
+
+    uint64_t entries_off = align_up_64(sizeof(art_mgram_hdr));
+    uint64_t vecs_off = align_up_64(entries_off + (uint64_t)n_items * sizeof(art_mgram_item));
+    uint64_t hash_off =
+        align_up_64(vecs_off + (uint64_t)n_items * (uint64_t)stride * sizeof(uint16_t));
+    uint64_t total_sz = hash_off + hash_cap * sizeof(uint32_t);
+
+    uint8_t *buf = calloc(1, (size_t)total_sz);
+    if (!buf)
+        return write_leave(db, auto_txn, XKSM_ENOMEM);
+
+    art_mgram_hdr *hdr = (art_mgram_hdr *)buf;
+    memcpy(hdr->magic, ART_MGRAM_MAGIC, 8);
+    hdr->version = 1u;
+    hdr->dim = dim;
+    hdr->stride_u16 = stride;
+    hdr->n_entries = (uint64_t)n_items;
+    hdr->hash_cap = hash_cap;
+    hdr->entries_off = entries_off;
+    hdr->vecs_off = vecs_off;
+    hdr->hash_off = hash_off;
+
+    art_mgram_item *ep = (art_mgram_item *)(buf + entries_off);
+    uint16_t *vp = (uint16_t *)(buf + vecs_off);
+    uint32_t *hp = (uint32_t *)(buf + hash_off);
+    uint64_t mask = hash_cap - 1ull;
+
+    for (size_t i = 0; i < n_items; ++i) {
+        ep[i] = items[i];
+        if (items[i].order == 2u) {
+            hdr->bigram_count++;
+            hdr->bigram_tokens += items[i].count;
+        } else if (items[i].order == 3u) {
+            hdr->trigram_count++;
+            hdr->trigram_tokens += items[i].count;
+        } else if (items[i].order == 4u) {
+            hdr->quadgram_count++;
+            hdr->quadgram_tokens += items[i].count;
+        }
+        art_f32_to_f16_vec(vecs + i * dim, vp + (uint64_t)i * (uint64_t)stride, dim, 0);
+        uint64_t slot = items[i].key_hash & mask;
+        while (hp[slot] != 0u)
+            slot = (slot + 1ull) & mask;
+        hp[slot] = (uint32_t)(i + 1u);
+    }
+
+    char p[4200];
+    int ok = file_path(db, "mgrams.f16", p, sizeof p) &&
+             art__write_file_atomic(p, buf, (size_t)total_sz);
+    free(buf);
+    if (!ok)
+        return write_leave(db, auto_txn, art__fail(db, XKSM_EIO, "cannot write mgrams.f16"));
+
+    reload_optional_mmap(db, &db->mgrams, "mgrams.f16");
+    sync_ngram_ram_locked(db);
+    db->txn_dirty = 1;
+    return write_leave(db, auto_txn, XKSM_OK);
+}
+
+int art_mgrams_has(art_db *db, uint32_t *dim_out, uint64_t *bi_out, uint64_t *tri_out,
+                   uint64_t *quad_out)
+{
+    if (!db)
+        return 0;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    const art_mgram_hdr *h = mgram_hdr_locked(db);
+    int ok = h != NULL && h->n_entries > 0;
+    if (ok) {
+        if (dim_out)
+            *dim_out = h->dim;
+        if (bi_out)
+            *bi_out = h->bigram_count;
+        if (tri_out)
+            *tri_out = h->trigram_count;
+        if (quad_out)
+            *quad_out = h->quadgram_count;
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return ok;
+}
+
+int art_mgrams_lookup(art_db *db, uint8_t order, const char *const *toks, const size_t *lens,
+                      uint32_t *count_out, float *vec_out, size_t dim)
+{
+    if (!db || order < 2u || order > 4u || !toks || !lens)
+        return 0;
+    uint64_t h1 = 0, h2 = 0;
+    art_mgram_hash_tokens(order, toks, lens, &h1, &h2);
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    const art_mgram_hdr *h = mgram_hdr_locked(db);
+    if (!h || h->n_entries == 0 || (vec_out && dim != h->dim)) {
+        if (need_lock)
+            pthread_rwlock_unlock(&db->rwlock);
+        return 0;
+    }
+    const uint8_t *base = (const uint8_t *)db->mgrams.ptr;
+    const art_mgram_item *ep = (const art_mgram_item *)(base + h->entries_off);
+    const uint32_t *hp = (const uint32_t *)(base + h->hash_off);
+    const uint16_t *vp = (db->ngram_in_ram && db->mgram_ram_vecs &&
+                          db->mgram_ram_bytes >= h->n_entries * h->stride_u16 * sizeof(uint16_t))
+                             ? db->mgram_ram_vecs
+                             : (const uint16_t *)(base + h->vecs_off);
+    uint64_t mask = h->hash_cap - 1ull;
+    uint64_t slot = h1 & mask;
+    int found = 0;
+    for (;;) {
+        uint32_t idx1 = hp[slot];
+        if (idx1 == 0u)
+            break;
+        uint32_t idx = idx1 - 1u;
+        if (idx < h->n_entries && ep[idx].order == order && ep[idx].key_hash == h1 &&
+            ep[idx].key_sig == h2) {
+            if (count_out)
+                *count_out = ep[idx].count;
+            if (vec_out)
+                art_f16_to_f32_vec(vp + (uint64_t)idx * (uint64_t)h->stride_u16, vec_out, dim);
+            found = 1;
+            break;
+        }
+        slot = (slot + 1ull) & mask;
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return found;
+}
+
+size_t art_set_l3_budget(art_db *db, size_t bytes)
+{
+    if (!db)
+        return XKSM_L3_BYTES_DEFAULT;
+    size_t lo = (size_t)XKSM_L3_MB_MIN << 20;
+    size_t hi = (size_t)XKSM_L3_MB_MAX << 20;
+    if (bytes < lo)
+        bytes = lo;
+    if (bytes > hi)
+        bytes = hi;
+    pthread_rwlock_wrlock(&db->rwlock);
+    db->l3_budget_bytes = (uint64_t)bytes;
+    /* Advise kernel to keep only the <=8 MiB hot tail of vectors.q4 resident */
+    if (db->n_models > 0 && db->models[0].q4.ptr && db->sb.mem_slot_count > 0) {
+        uint64_t n = db->sb.mem_slot_count;
+        uint64_t hot_slots = db->l3_budget_bytes / 68ull;
+        uint64_t hot_start = (n > hot_slots) ? (n - hot_slots) : 0ull;
+        uint64_t hot_off = (hot_start * 64ull) & ~4095ull;
+        uint64_t end_off = n * 64ull;
+        if (end_off > db->models[0].q4.map_len)
+            end_off = db->models[0].q4.map_len;
+        if (hot_off > 0 && hot_off <= end_off)
+            (void)posix_madvise(db->models[0].q4.ptr, (size_t)hot_off, POSIX_MADV_SEQUENTIAL);
+        if (end_off > hot_off)
+            (void)posix_madvise((uint8_t *)db->models[0].q4.ptr + hot_off,
+                                (size_t)(end_off - hot_off), POSIX_MADV_WILLNEED);
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+    return bytes;
+}
+
+size_t art_get_l3_budget(const art_db *db)
+{
+    return db && db->l3_budget_bytes ? (size_t)db->l3_budget_bytes : XKSM_L3_BYTES_DEFAULT;
+}
+
+/* ---- Lock-free cross-process telemetry & hook injection ring (telemetry.bin) ------------ */
+
+static art_telem_shm *telem_shm(art_db *db)
+{
+    if (!db || !db->telem.ptr || db->telem.map_len < sizeof(art_telem_shm))
+        return NULL;
+    art_telem_shm *shm = (art_telem_shm *)db->telem.ptr;
+    if (memcmp(shm->hdr.magic, ART_TELEM_MAGIC, 8) != 0 ||
+        (shm->hdr.version != 1u && shm->hdr.version != 2u && shm->hdr.version != 3u) ||
+        shm->hdr.ring_cap != XKSM_HOOK_RING_CAP)
+        return NULL;
+    return shm;
+}
+
+void art_telem_record_embed(art_db *db, uint64_t word_hits, uint64_t oov_hits,
+                            uint64_t bigram_hits, uint64_t tokens, uint64_t embed_us)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return;
+    atomic_fetch_add_explicit(&shm->hdr.ngram_embed_calls, 1ull, memory_order_relaxed);
+    if (word_hits)
+        atomic_fetch_add_explicit(&shm->hdr.ngram_word_hits, word_hits, memory_order_relaxed);
+    if (oov_hits)
+        atomic_fetch_add_explicit(&shm->hdr.ngram_oov_hits, oov_hits, memory_order_relaxed);
+    if (bigram_hits)
+        atomic_fetch_add_explicit(&shm->hdr.ngram_bigram_hits, bigram_hits, memory_order_relaxed);
+    if (word_hits || oov_hits || bigram_hits)
+        atomic_fetch_add_explicit(&shm->hdr.ngram_queries_enhanced, 1ull, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.last_embed_us, embed_us, memory_order_relaxed);
+    if (tokens)
+        atomic_fetch_add_explicit(&shm->hdr.tokens_embedded_total, tokens, memory_order_relaxed);
+    if (embed_us)
+        atomic_fetch_add_explicit(&shm->hdr.embed_us_total, embed_us, memory_order_relaxed);
+}
+
+void art_telem_record_scan(art_db *db, uint32_t scan_mode, uint64_t slots_scanned,
+                           uint64_t rescores, uint64_t bytes_scanned, uint64_t scan_us)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return;
+    if (scan_mode == 1u)
+        atomic_fetch_add_explicit(&shm->hdr.scans_q4, 1ull, memory_order_relaxed);
+    else if (scan_mode == 2u)
+        atomic_fetch_add_explicit(&shm->hdr.scans_bin, 1ull, memory_order_relaxed);
+    else
+        atomic_fetch_add_explicit(&shm->hdr.scans_f16, 1ull, memory_order_relaxed);
+    if (rescores)
+        atomic_fetch_add_explicit(&shm->hdr.q4_rescores, rescores, memory_order_relaxed);
+    if (slots_scanned) {
+        atomic_fetch_add_explicit(&shm->hdr.vec_slots_scanned_total, slots_scanned,
+                                  memory_order_relaxed);
+        atomic_store_explicit(&shm->hdr.last_scan_slots, slots_scanned, memory_order_relaxed);
+    }
+    if (bytes_scanned)
+        atomic_fetch_add_explicit(&shm->hdr.bytes_read_total, bytes_scanned, memory_order_relaxed);
+    if (scan_us)
+        atomic_fetch_add_explicit(&shm->hdr.vec_scan_us_total, scan_us, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.last_scan_us, scan_us, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.last_scan_mode, scan_mode, memory_order_relaxed);
+    uint32_t pos = atomic_fetch_add_explicit(&shm->hdr.scan_hist_pos, 1u, memory_order_relaxed) &
+                   (XKSM_TELEMETRY_HIST - 1u);
+    uint32_t v = scan_us > UINT32_MAX ? UINT32_MAX : (uint32_t)scan_us;
+    atomic_store_explicit(&shm->hdr.recent_scan_us[pos], v, memory_order_relaxed);
+}
+
+void art_telem_record_io(art_db *db, uint64_t bytes_read, uint64_t bytes_written)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return;
+    if (bytes_read)
+        atomic_fetch_add_explicit(&shm->hdr.bytes_read_total, bytes_read, memory_order_relaxed);
+    if (bytes_written)
+        atomic_fetch_add_explicit(&shm->hdr.bytes_written_total, bytes_written,
+                                  memory_order_relaxed);
+}
+
+void art_telem_record_recall(art_db *db, uint64_t recall_us, uint64_t verbal_hits,
+                             uint64_t code_hits, uint64_t mmr_drops, uint64_t gate_drops,
+                             uint64_t chars_injected)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return;
+    atomic_fetch_add_explicit(&shm->hdr.recalls_total, 1ull, memory_order_relaxed);
+    if (verbal_hits + code_hits > 0)
+        atomic_fetch_add_explicit(&shm->hdr.recalls_injected, 1ull, memory_order_relaxed);
+    if (verbal_hits)
+        atomic_fetch_add_explicit(&shm->hdr.recall_hits_verbal, verbal_hits, memory_order_relaxed);
+    if (code_hits)
+        atomic_fetch_add_explicit(&shm->hdr.recall_hits_code, code_hits, memory_order_relaxed);
+    if (mmr_drops)
+        atomic_fetch_add_explicit(&shm->hdr.recall_mmr_drops, mmr_drops, memory_order_relaxed);
+    if (gate_drops)
+        atomic_fetch_add_explicit(&shm->hdr.recall_gate_drops, gate_drops, memory_order_relaxed);
+    if (chars_injected)
+        atomic_fetch_add_explicit(&shm->hdr.recall_chars_total, chars_injected,
+                                  memory_order_relaxed);
+    if (recall_us)
+        atomic_fetch_add_explicit(&shm->hdr.recall_us_total, recall_us, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.last_recall_us, recall_us, memory_order_relaxed);
+    uint32_t rpos = atomic_fetch_add_explicit(&shm->hdr.recall_hist_pos, 1u, memory_order_relaxed) &
+                    (XKSM_TELEMETRY_HIST - 1u);
+    uint32_t v = recall_us > UINT32_MAX ? UINT32_MAX : (uint32_t)recall_us;
+    atomic_store_explicit(&shm->hdr.recent_recall_us[rpos], v, memory_order_relaxed);
+}
+
+void art_telem_record_pteca(art_db *db, uint64_t tok_ingested, uint64_t tok_generated,
+                            uint64_t embeds_injected, uint64_t embeds_recalled,
+                            uint64_t bi_hits, uint64_t tri_hits, uint64_t quad_hits,
+                            uint64_t infini_hits, uint64_t infini_queries,
+                            uint64_t infini_max_len)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    if (tok_ingested)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_tokens_ingested, tok_ingested,
+                                  memory_order_relaxed);
+    if (tok_generated)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_tokens_generated, tok_generated,
+                                  memory_order_relaxed);
+    if (embeds_injected)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_per_tok_embeds_injected, embeds_injected,
+                                  memory_order_relaxed);
+    if (embeds_recalled)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_per_tok_embeds_recalled, embeds_recalled,
+                                  memory_order_relaxed);
+    if (bi_hits)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_bi_hits, bi_hits, memory_order_relaxed);
+    if (tri_hits)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_tri_hits, tri_hits, memory_order_relaxed);
+    if (quad_hits)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_quad_hits, quad_hits, memory_order_relaxed);
+    if (infini_hits)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_infini_hits, infini_hits, memory_order_relaxed);
+    if (infini_queries)
+        atomic_fetch_add_explicit(&shm->hdr.infini_queries_total, infini_queries,
+                                  memory_order_relaxed);
+    if (infini_max_len) {
+        uint64_t cur = atomic_load_explicit(&shm->hdr.infini_max_match_len, memory_order_relaxed);
+        while (infini_max_len > cur &&
+               !atomic_compare_exchange_weak_explicit(&shm->hdr.infini_max_match_len, &cur,
+                                                      infini_max_len, memory_order_relaxed,
+                                                      memory_order_relaxed)) {
+        }
+    }
+}
+
+void art_telem_record_kv_cache(art_db *db, uint64_t prefix_preserved, uint64_t delta_skips)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    if (prefix_preserved)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_prefix_preserved, prefix_preserved,
+                                  memory_order_relaxed);
+    if (delta_skips)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_delta_skips, delta_skips,
+                                  memory_order_relaxed);
+}
+
+void art_telem_update_md_sync(art_db *db, uint64_t md_files, uint64_t md_bytes,
+                              uint64_t md_synced, uint64_t md_dirty, int64_t sync_us)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return;
+    atomic_store_explicit(&shm->hdr.md_files_total, md_files, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.md_bytes_total, md_bytes, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.md_synced_total, md_synced, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.md_dirty_count, md_dirty, memory_order_relaxed);
+    if (sync_us > 0)
+        atomic_store_explicit(&shm->hdr.md_last_sync_us, sync_us, memory_order_relaxed);
+}
+
+void art_telem_update_build(art_db *db, uint32_t state, uint32_t phase, uint32_t trigger,
+                            uint64_t done, uint64_t total, int64_t started_us,
+                            uint64_t last_ms, uint64_t rate_ops_s, uint64_t rate_kib_s)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return;
+    atomic_store_explicit(&shm->hdr.build_phase, phase, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.build_trigger, trigger, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.build_done, done, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.build_total, total, memory_order_relaxed);
+    if (started_us > 0)
+        atomic_store_explicit(&shm->hdr.build_started_us, started_us, memory_order_relaxed);
+    if (last_ms > 0)
+        atomic_store_explicit(&shm->hdr.build_last_ms, last_ms, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.build_rate_ops_s, rate_ops_s, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.build_rate_kib_s, rate_kib_s, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.build_state, state, memory_order_release);
+}
+
+xksm_status art_telem_record_hook(art_db *db, const xksm_hook_event *ev)
+{
+    if (!db || !ev)
+        return XKSM_EINVAL;
+    if (db->read_only)
+        return XKSM_OK;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return XKSM_OK;
+    uint64_t seq = atomic_fetch_add_explicit(&shm->hdr.hook_seq, 1ull, memory_order_acq_rel) + 1ull;
+    uint32_t idx = (uint32_t)((seq - 1ull) % XKSM_HOOK_RING_CAP);
+    xksm_hook_event rec = *ev;
+    rec.seq = seq;
+    rec.harness[sizeof rec.harness - 1] = 0;
+    rec.event[sizeof rec.event - 1] = 0;
+    rec.session[sizeof rec.session - 1] = 0;
+    rec.query[sizeof rec.query - 1] = 0;
+    rec.payload[sizeof rec.payload - 1] = 0;
+    if (rec.payload_len >= sizeof rec.payload)
+        rec.payload_len = (uint32_t)(sizeof rec.payload - 1u);
+    shm->ring[idx] = rec;
+    uint32_t hpos = atomic_fetch_add_explicit(&shm->hdr.hook_hist_pos, 1u, memory_order_relaxed) &
+                    (XKSM_TELEMETRY_HIST - 1u);
+    atomic_store_explicit(&shm->hdr.recent_hook_us[hpos], rec.latency_us, memory_order_relaxed);
+    return XKSM_OK;
+}
+
+static int hook_ev_cmp_desc(const void *a, const void *b)
+{
+    const xksm_hook_event *x = (const xksm_hook_event *)a;
+    const xksm_hook_event *y = (const xksm_hook_event *)b;
+    if (x->seq != y->seq)
+        return x->seq < y->seq ? 1 : -1;
+    return 0;
+}
+
+xksm_status art_telem_read_hooks(art_db *db, xksm_hook_event *out, size_t cap, size_t *count_out)
+{
+    if (!db || !count_out)
+        return XKSM_EINVAL;
+    *count_out = 0;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm)
+        return XKSM_OK;
+    xksm_hook_event tmp[XKSM_HOOK_RING_CAP];
+    size_t n = 0;
+    for (uint32_t i = 0; i < XKSM_HOOK_RING_CAP; ++i) {
+        xksm_hook_event r = shm->ring[i];
+        if (r.seq > 0) {
+            r.harness[sizeof r.harness - 1] = 0;
+            r.event[sizeof r.event - 1] = 0;
+            r.session[sizeof r.session - 1] = 0;
+            r.query[sizeof r.query - 1] = 0;
+            r.payload[sizeof r.payload - 1] = 0;
+            tmp[n++] = r;
+        }
+    }
+    if (n > 1u)
+        qsort(tmp, n, sizeof tmp[0], hook_ev_cmp_desc);
+    if (out && cap > 0) {
+        size_t cp = n < cap ? n : cap;
+        memcpy(out, tmp, cp * sizeof tmp[0]);
+        *count_out = cp;
+    } else {
+        *count_out = n;
+    }
+    return XKSM_OK;
+}
+
+void art_telem_snapshot(art_db *db, uint64_t ram_limit_bytes, uint64_t ram_cache_bytes,
+                        xksm_telemetry *out)
+{
+    if (!db || !out)
+        return;
+    memset(out, 0, sizeof *out);
+    art_engine_stats es;
+    art_get_stats(db, &es);
+
+    pthread_rwlock_rdlock(&db->rwlock);
+    uint64_t l3_budget = db->l3_budget_bytes ? db->l3_budget_bytes : XKSM_L3_BYTES_DEFAULT;
+    uint64_t n_slots = db->sb.mem_slot_count;
+    uint64_t live_q4_bytes = 0, q4_file = 0, q4n_file = 0, bin_file = 0;
+    int qready = 0;
+    if (db->n_models > 0) {
+        const art_model_slab *ms = &db->models[0];
+        q4_file = ms->q4.file_len;
+        q4n_file = ms->q4n.file_len;
+        bin_file = ms->bin.file_len;
+        qready = (ms->dim == 128u && ms->q4.ptr && ms->q4n.ptr && ms->bin.ptr &&
+                  ms->q4.map_len >= n_slots * 64ull && ms->q4n.map_len >= n_slots * 4ull &&
+                  ms->bin.map_len >= n_slots * 16ull);
+        if (qready)
+            live_q4_bytes = n_slots * 68ull;
+    }
+    uint64_t hot_bytes = live_q4_bytes <= l3_budget ? live_q4_bytes : l3_budget;
+    uint64_t hot_slots = hot_bytes / 68ull;
+    uint64_t cold_bytes = live_q4_bytes > l3_budget ? (live_q4_bytes - l3_budget) : 0ull;
+
+    out->l3_budget_bytes = l3_budget;
+    out->l3_hot_q4_bytes = hot_bytes;
+    out->l3_hot_slots = hot_slots;
+    out->cold_stream_q4_bytes = cold_bytes;
+    out->ram_limit_bytes = ram_limit_bytes;
+    out->ram_cache_bytes = ram_cache_bytes;
+    out->ram_ngram_bytes = db->ngram_ram_bytes + db->mgram_ram_bytes;
+    out->disk_total_bytes = es.total_disk_bytes;
+
+    out->vec_f16_bytes = es.vec_slab_bytes;
+    out->vec_q4_bytes = q4_file;
+    out->vec_q4n_bytes = q4n_file;
+    out->vec_bin_bytes = bin_file;
+    out->quant_ready = (uint32_t)qready;
+
+    /* Count unigrams vs word bigrams + exact token counts in vocab.f16 & lex.inv */
+    out->db_tokens_total = db->sb.lex_total_tokens;
+    out->vocab_bytes = es.vocab_bytes;
+    const art_vocab_hdr *vh = vocab_hdr_locked(db);
+    if (vh) {
+        const uint8_t *base = (const uint8_t *)db->vocab.ptr;
+        const char *warena = (const char *)(base + vh->words_off);
+        const art_vocab_entry *ent = (const art_vocab_entry *)(base + vh->entries_off);
+        uint64_t bg = 0, bg_toks = 0;
+        for (uint64_t i = 0; i < vh->nwords; ++i) {
+            if (memchr(warena + ent[i].word_off, '\x1f', ent[i].word_len) != NULL) {
+                bg++;
+                bg_toks += ent[i].count;
+            }
+        }
+        out->vocab_bigrams = bg;
+        out->vocab_unigrams = vh->nwords - bg;
+        out->vocab_tokens_total = vh->total_count;
+        out->bigram_tokens_total = bg_toks;
+        if (out->db_tokens_total == 0)
+            out->db_tokens_total = vh->total_count;
+    }
+    const art_ngram_hdr *nh = ngram_hdr_locked(db);
+    if (nh) {
+        out->ngram_buckets = nh->n_buckets;
+        out->ngram_bytes = db->ngrams.file_len;
+        out->ngram_trained_words = nh->trained_words;
+        out->ngram_active_buckets = nh->active_buckets;
+        out->ngram_tokens_total = nh->total_ngram_tokens;
+    }
+    out->ngram_base_bytes = (64ull << 20); /* 64 MiB base, dynamically growing 2x as memories grow */
+    out->ngram_in_ram = (uint32_t)(db->ngram_in_ram && db->ngram_ram_vecs != NULL);
+    out->ngram_precision_bits = 16u; /* ALWAYS IEEE-754 F16, never Q4 */
+    const art_mgram_hdr *mh = mgram_hdr_locked(db);
+    if (mh) {
+        out->mgram_bigrams = mh->bigram_count;
+        out->mgram_trigrams = mh->trigram_count;
+        out->mgram_quadgrams = mh->quadgram_count;
+        out->mgram_bytes = db->mgrams.file_len;
+        out->trigram_tokens_total = mh->trigram_tokens;
+        out->quadgram_tokens_total = mh->quadgram_tokens;
+        if (mh->bigram_tokens > out->bigram_tokens_total)
+            out->bigram_tokens_total = mh->bigram_tokens;
+    }
+    if (db->infini.ptr && db->infini.map_len >= sizeof(art_infini_hdr)) {
+        const art_infini_hdr *ih = (const art_infini_hdr *)db->infini.ptr;
+        if (memcmp(ih->magic, ART_INFINI_MAGIC, 8) == 0 && ih->version == 1u) {
+            out->infini_tokens_indexed = ih->n_tokens;
+            out->infini_docs_indexed = ih->n_docs;
+            out->infini_bytes = db->infini.file_len;
+        }
+    }
+    pthread_rwlock_unlock(&db->rwlock);
+
+    out->hook_ring_cap = XKSM_HOOK_RING_CAP;
+    art_telem_shm *shm = telem_shm(db);
+    if (shm) {
+        out->scans_f16 = atomic_load_explicit(&shm->hdr.scans_f16, memory_order_relaxed);
+        out->scans_q4 = atomic_load_explicit(&shm->hdr.scans_q4, memory_order_relaxed);
+        out->scans_bin = atomic_load_explicit(&shm->hdr.scans_bin, memory_order_relaxed);
+        out->q4_rescores = atomic_load_explicit(&shm->hdr.q4_rescores, memory_order_relaxed);
+        out->last_scan_us = atomic_load_explicit(&shm->hdr.last_scan_us, memory_order_relaxed);
+        out->last_scan_mode = atomic_load_explicit(&shm->hdr.last_scan_mode, memory_order_relaxed);
+        out->ngram_embed_calls = atomic_load_explicit(&shm->hdr.ngram_embed_calls, memory_order_relaxed);
+        out->ngram_word_hits = atomic_load_explicit(&shm->hdr.ngram_word_hits, memory_order_relaxed);
+        out->ngram_oov_hits = atomic_load_explicit(&shm->hdr.ngram_oov_hits, memory_order_relaxed);
+        out->ngram_bigram_hits = atomic_load_explicit(&shm->hdr.ngram_bigram_hits, memory_order_relaxed);
+        out->ngram_queries_enhanced =
+            atomic_load_explicit(&shm->hdr.ngram_queries_enhanced, memory_order_relaxed);
+        out->last_embed_us = atomic_load_explicit(&shm->hdr.last_embed_us, memory_order_relaxed);
+        uint64_t hseq = atomic_load_explicit(&shm->hdr.hook_seq, memory_order_acquire);
+        out->hook_inject_total = hseq;
+        out->hook_ring_count =
+            hseq < XKSM_HOOK_RING_CAP ? (uint32_t)hseq : (uint32_t)XKSM_HOOK_RING_CAP;
+        uint32_t sp = atomic_load_explicit(&shm->hdr.scan_hist_pos, memory_order_relaxed);
+        uint32_t hp = atomic_load_explicit(&shm->hdr.hook_hist_pos, memory_order_relaxed);
+        uint32_t rp = atomic_load_explicit(&shm->hdr.recall_hist_pos, memory_order_relaxed);
+        for (uint32_t i = 0; i < XKSM_TELEMETRY_HIST; ++i) {
+            out->recent_scan_us[i] = atomic_load_explicit(
+                &shm->hdr.recent_scan_us[(sp + i) & (XKSM_TELEMETRY_HIST - 1u)],
+                memory_order_relaxed);
+            out->recent_hook_us[i] = atomic_load_explicit(
+                &shm->hdr.recent_hook_us[(hp + i) & (XKSM_TELEMETRY_HIST - 1u)],
+                memory_order_relaxed);
+            out->recent_recall_us[i] = atomic_load_explicit(
+                &shm->hdr.recent_recall_us[(rp + i) & (XKSM_TELEMETRY_HIST - 1u)],
+                memory_order_relaxed);
+        }
+        out->bytes_read_total =
+            atomic_load_explicit(&shm->hdr.bytes_read_total, memory_order_relaxed);
+        out->bytes_written_total =
+            atomic_load_explicit(&shm->hdr.bytes_written_total, memory_order_relaxed);
+        out->vec_slots_scanned_total =
+            atomic_load_explicit(&shm->hdr.vec_slots_scanned_total, memory_order_relaxed);
+        out->vec_scan_us_total =
+            atomic_load_explicit(&shm->hdr.vec_scan_us_total, memory_order_relaxed);
+        out->last_scan_slots =
+            atomic_load_explicit(&shm->hdr.last_scan_slots, memory_order_relaxed);
+        out->tokens_embedded_total =
+            atomic_load_explicit(&shm->hdr.tokens_embedded_total, memory_order_relaxed);
+        out->embed_us_total = atomic_load_explicit(&shm->hdr.embed_us_total, memory_order_relaxed);
+        out->recalls_total = atomic_load_explicit(&shm->hdr.recalls_total, memory_order_relaxed);
+        out->recalls_injected =
+            atomic_load_explicit(&shm->hdr.recalls_injected, memory_order_relaxed);
+        out->recall_hits_verbal =
+            atomic_load_explicit(&shm->hdr.recall_hits_verbal, memory_order_relaxed);
+        out->recall_hits_code =
+            atomic_load_explicit(&shm->hdr.recall_hits_code, memory_order_relaxed);
+        out->recall_mmr_drops =
+            atomic_load_explicit(&shm->hdr.recall_mmr_drops, memory_order_relaxed);
+        out->recall_gate_drops =
+            atomic_load_explicit(&shm->hdr.recall_gate_drops, memory_order_relaxed);
+        out->recall_chars_total =
+            atomic_load_explicit(&shm->hdr.recall_chars_total, memory_order_relaxed);
+        out->recall_us_total = atomic_load_explicit(&shm->hdr.recall_us_total, memory_order_relaxed);
+        out->last_recall_us = atomic_load_explicit(&shm->hdr.last_recall_us, memory_order_relaxed);
+        out->md_files_total = atomic_load_explicit(&shm->hdr.md_files_total, memory_order_relaxed);
+        out->md_bytes_total = atomic_load_explicit(&shm->hdr.md_bytes_total, memory_order_relaxed);
+        out->md_synced_total = atomic_load_explicit(&shm->hdr.md_synced_total, memory_order_relaxed);
+        out->md_dirty_count = atomic_load_explicit(&shm->hdr.md_dirty_count, memory_order_relaxed);
+        out->md_last_sync_us = atomic_load_explicit(&shm->hdr.md_last_sync_us, memory_order_relaxed);
+        out->build_state = atomic_load_explicit(&shm->hdr.build_state, memory_order_acquire);
+        out->build_phase = atomic_load_explicit(&shm->hdr.build_phase, memory_order_relaxed);
+        out->build_trigger = atomic_load_explicit(&shm->hdr.build_trigger, memory_order_relaxed);
+        out->build_done = atomic_load_explicit(&shm->hdr.build_done, memory_order_relaxed);
+        out->build_total = atomic_load_explicit(&shm->hdr.build_total, memory_order_relaxed);
+        out->build_started_us =
+            atomic_load_explicit(&shm->hdr.build_started_us, memory_order_relaxed);
+        out->build_last_ms = atomic_load_explicit(&shm->hdr.build_last_ms, memory_order_relaxed);
+        out->build_rate_ops_s =
+            atomic_load_explicit(&shm->hdr.build_rate_ops_s, memory_order_relaxed);
+        out->build_rate_kib_s =
+            atomic_load_explicit(&shm->hdr.build_rate_kib_s, memory_order_relaxed);
+        if (shm->hdr.version >= 3u) {
+            out->pteca_tokens_ingested =
+                atomic_load_explicit(&shm->hdr.pteca_tokens_ingested, memory_order_relaxed);
+            out->pteca_tokens_generated =
+                atomic_load_explicit(&shm->hdr.pteca_tokens_generated, memory_order_relaxed);
+            out->pteca_per_tok_embeds_injected = atomic_load_explicit(
+                &shm->hdr.pteca_per_tok_embeds_injected, memory_order_relaxed);
+            out->pteca_per_tok_embeds_recalled = atomic_load_explicit(
+                &shm->hdr.pteca_per_tok_embeds_recalled, memory_order_relaxed);
+            out->pteca_bi_hits =
+                atomic_load_explicit(&shm->hdr.pteca_bi_hits, memory_order_relaxed);
+            out->pteca_tri_hits =
+                atomic_load_explicit(&shm->hdr.pteca_tri_hits, memory_order_relaxed);
+            out->pteca_quad_hits =
+                atomic_load_explicit(&shm->hdr.pteca_quad_hits, memory_order_relaxed);
+            out->pteca_infini_hits =
+                atomic_load_explicit(&shm->hdr.pteca_infini_hits, memory_order_relaxed);
+            out->infini_queries_total =
+                atomic_load_explicit(&shm->hdr.infini_queries_total, memory_order_relaxed);
+            out->infini_max_match_len =
+                atomic_load_explicit(&shm->hdr.infini_max_match_len, memory_order_relaxed);
+            out->pteca_kv_prefix_preserved =
+                atomic_load_explicit(&shm->hdr.pteca_kv_prefix_preserved, memory_order_relaxed);
+            out->pteca_kv_delta_skips =
+                atomic_load_explicit(&shm->hdr.pteca_kv_delta_skips, memory_order_relaxed);
+        }
+    }
 }
 
 /* ---- sessions --------------------------------------------------------------------------- */
@@ -4186,7 +5623,8 @@ xksm_status art_backup_archive(art_db *db, const char *dest_path, xksm_backup_re
     static const char *const fixed_files[] = {
         "super.0", "super.1", "meta_hot.idx", "meta_ext.idx", "hashes.idx",
         "text.slab", "sources.idx", "sources.slab", "source_meta.slab",
-        "ns.tbl", "models.tbl", "vectors.f16", "vocab.f16", "lex.inv",
+        "ns.tbl", "models.tbl", "vectors.f16", "vectors.q4", "vectors.q4n",
+        "vectors.bin", "vocab.f16", "ngrams.f16", "mgrams.f16", "infini.idx", "lex.inv",
         "lineage.idx", "sessions.idx", "kv.bin", "events.log"
     };
     char extra_names[ART_MAX_MODELS * 2u][64];

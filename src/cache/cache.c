@@ -182,6 +182,7 @@ xksm_status xksm__cache_init(xksm *x)
         return XKSM_ENOMEM;
     c->db = x->art;
     c->pct = XKSM_CACHE_PCT_DEFAULT;
+    c->limit = XKSM_CACHE_BYTES_DEFAULT; /* 256 MiB default host RAM buffer */
     c->counted = 0; /* lazy: avoid full-table SELECT count(*) on every xksm_open */
     x->cache = c;
     return XKSM_OK;

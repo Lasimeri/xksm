@@ -28,7 +28,7 @@ Source: `cli/harness.c`, `src/core/session.c`, `src/core/config.c`, `integration
 | Item | Path |
 |---|---|
 | Root | `$XKSM_HOME`, else `~/XKS-memories` (mode `700`) |
-| Store | `$XKSM_STORE`, else `ROOT/.index/agents.art/` (Artichoke zero-SQLite MVCC directory store, mode `700` dir / `600` slabs: `super.0`/`super.1` SHA3-512 superblocks, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `vocab.f16`, `lex.inv`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`) |
+| Store | `$XKSM_STORE`, else `ROOT/.index/agents.art/` (Artichoke zero-SQLite MVCC directory store, mode `700` dir / `600` slabs, unlimited on-disk growth: `super.0`/`super.1` SHA3-512 superblocks, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `vectors.q4`, `vectors.q4n`, `vectors.bin`, `vocab.f16`, `ngrams.f16`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `lex.inv`, `lineage.idx`, `telemetry.bin`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`) |
 | Config | `~/.config/xks-memory/config.ini` (shared across CLI, hooks, MCP, and `xksm-tui` Tab 8) |
 | Session mirrors | `ROOT/HARNESS/YYYY-MM-DD_HHMMSS_SESSION/`: `session.md` and one `YYYY-MM-DD_HH-MM-SS.mmm_ROLE_SHA8.md` per turn (mode `600`). Rebuilt via `xksm mirror`; disabled with `XKSM_MIRROR=0`; audited via `xksm verify`. |
 | Local backups | `ROOT/.backups/` (mode `700`): single-file `.art` (`ARTARC01` + `SHA3-512` trailer, mode `600`) snapshots written by `xksm backup` or `xksm-tui` Tab `6 Backup, CNSA 2.0 & Sync`. |
@@ -62,6 +62,9 @@ interactively inside `xksm-tui` Tab `8 Config & Tuning`:
 | `threads` | `XKSM_THREADS` | Recall worker pool threads (`1..128`, default `4`) |
 | `embed_threads` | `XKSM_EMBED_THREADS` | Embedding worker pool threads (`1..128`, default `4`) |
 | `cache_percent` | `XKSM_CACHE_PERCENT` | Tier-1 RAM record cache share (`5..50`, default `25`) |
+| `cache_mb` | `XKSM_CACHE_MB` | Host RAM memory buffer ceiling in MiB (`0` = unlimited, default `256`) |
+| `l3_buffer_mb` | `XKSM_L3_MB` | Strict L3 cache hot vector buffer cap in MiB (`1..32`, default `8`; cold overflow streams NTA) |
+| `ngram_residency` | `XKSM_NGRAM_MODE` | Context-enhancing F16 n-gram table residency: `ram` (default, pinned F16) or `disk` (mmap F16; never Q4) |
 | `auto_rebuild_threshold` | `XKSM_AUTO_REBUILD_THRESHOLD` | Store growth ratio triggering background semantic rebuild |
 | `github_repo` | `XKSM_GITHUB_REPO` | Private GitHub repository for CNSA 2.0 backup and `xksm sync` |
 | `backup_schedule` | `XKSM_BACKUP_SCHEDULE` | Automated backup cadence (`hourly\|daily\|weekly\|off`) |

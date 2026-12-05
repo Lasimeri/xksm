@@ -1,8 +1,8 @@
-//! Declarative metadata and editing logic for all 17 persistent fields in
+//! Declarative metadata and editing logic for all 20 persistent fields in
 //! ~/.config/xks-memory/config.ini (exact match with include/xksm.h and src/core/config.c).
 use crate::store::Config;
 
-pub const CONFIG_FIELD_COUNT: usize = 17;
+pub const CONFIG_FIELD_COUNT: usize = 20;
 
 pub struct ConfigFieldMeta {
     pub key: &'static str,
@@ -96,10 +96,26 @@ pub const CONFIG_FIELDS: [ConfigFieldMeta; CONFIG_FIELD_COUNT] = [
         range: "off|hourly|daily|weekly",
         desc: "Automatic scheduled encrypted backup cadence",
     },
+    ConfigFieldMeta {
+        key: "cache_mb",
+        range: "0..65536 MiB (256)",
+        desc: "Host RAM memory buffer ceiling in MiB (0 = unlimited)",
+    },
+    ConfigFieldMeta {
+        key: "l3_buffer_mb",
+        range: "1..32 MiB (8)",
+        desc: "Strict L3 cache hot vector working-set cap (avoids L3 eviction)",
+    },
+    ConfigFieldMeta {
+        key: "ngram_residency",
+        range: "ram|disk (always F16)",
+        desc: "Context-enhancing F16 n-gram table residency (never Q4)",
+    },
 ];
 
 pub const CROSS_HARNESS_VALS: [&str; 3] = ["off", "project", "all"];
 pub const BACKUP_SCHEDULE_VALS: [&str; 4] = ["off", "hourly", "daily", "weekly"];
+pub const NGRAM_RESIDENCY_VALS: [&str; 2] = ["ram", "disk"];
 
 fn cycle_str(cur: &str, vals: &[&str], dir: i32) -> String {
     let idx = vals.iter().position(|&v| v == cur).unwrap_or(0) as i32;
@@ -162,6 +178,18 @@ pub fn format_field(cfg: &Config, idx: usize) -> String {
                 cfg.backup_schedule.clone()
             }
         }
+        17 => {
+            if cfg.cache_mb == 0 {
+                "0 (unlimited)".into()
+            } else {
+                format!("{} MiB", cfg.cache_mb)
+            }
+        }
+        18 => format!("{} MiB (strict L3)", cfg.l3_buffer_mb),
+        19 => format!(
+            "{} (F16)",
+            if cfg.ngram_residency == "disk" { "disk" } else { "ram" }
+        ),
         _ => String::new(),
     }
 }
@@ -185,6 +213,9 @@ pub fn raw_value_for_edit(cfg: &Config, idx: usize) -> String {
         14 => cfg.auto_rebuild_threshold.to_string(),
         15 => cfg.github_repo.clone(),
         16 => cfg.backup_schedule.clone(),
+        17 => cfg.cache_mb.to_string(),
+        18 => cfg.l3_buffer_mb.to_string(),
+        19 => cfg.ngram_residency.clone(),
         _ => String::new(),
     }
 }
@@ -194,7 +225,7 @@ pub fn is_text_field(idx: usize) -> bool {
 }
 
 pub fn is_toggle_or_enum(idx: usize) -> bool {
-    matches!(idx, 9 | 10 | 16)
+    matches!(idx, 9 | 10 | 16 | 19)
 }
 
 pub fn step_field(cfg: &mut Config, idx: usize, dir: i32) {
@@ -237,6 +268,9 @@ pub fn step_field(cfg: &mut Config, idx: usize, dir: i32) {
         14 => cfg.auto_rebuild_threshold = (cfg.auto_rebuild_threshold + s * 50).clamp(50, 50000),
         15 => {}
         16 => cfg.backup_schedule = cycle_str(&cfg.backup_schedule, &BACKUP_SCHEDULE_VALS, s),
+        17 => cfg.cache_mb = (cfg.cache_mb + s * 32).clamp(0, 65536),
+        18 => cfg.l3_buffer_mb = (cfg.l3_buffer_mb + s).clamp(1, 32),
+        19 => cfg.ngram_residency = cycle_str(&cfg.ngram_residency, &NGRAM_RESIDENCY_VALS, s),
         _ => {}
     }
 }
@@ -343,6 +377,20 @@ pub fn apply_field_text(cfg: &mut Config, idx: usize, raw: &str) -> Result<(), S
             }
             cfg.backup_schedule = v.to_string();
         }
+        17 => {
+            let n: i32 = v.parse().map_err(|_| "expected integer 0..65536 MiB")?;
+            cfg.cache_mb = n.clamp(0, 65536);
+        }
+        18 => {
+            let n: i32 = v.parse().map_err(|_| "expected integer 1..32 MiB")?;
+            cfg.l3_buffer_mb = n.clamp(1, 32);
+        }
+        19 => {
+            if !NGRAM_RESIDENCY_VALS.contains(&v) {
+                return Err("ngram_residency must be ram or disk".into());
+            }
+            cfg.ngram_residency = v.to_string();
+        }
         _ => {}
     }
     Ok(())
@@ -367,6 +415,9 @@ pub fn field_changed(cur: &Config, saved: &Config, idx: usize) -> bool {
         14 => cur.auto_rebuild_threshold != saved.auto_rebuild_threshold,
         15 => cur.github_repo != saved.github_repo,
         16 => cur.backup_schedule != saved.backup_schedule,
+        17 => cur.cache_mb != saved.cache_mb,
+        18 => cur.l3_buffer_mb != saved.l3_buffer_mb,
+        19 => cur.ngram_residency != saved.ngram_residency,
         _ => false,
     }
 }

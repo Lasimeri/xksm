@@ -241,7 +241,7 @@ typedef struct xksm_import_result {
     size_t duplicates;       /* chunks already stored in the namespace */
 } xksm_import_result;
 
-#define XKSM_MAX_SOURCE ((size_t)64 << 20) /* 64 MiB per imported file or buffer */
+#define XKSM_MAX_SOURCE ((size_t)0) /* 0 = unlimited on-disk source size */
 
 /* Import one regular file. XKSM_EXISTS: an identical source (same SHA-256) is already
  * stored; result->source_id names it and nothing is written. */
@@ -317,8 +317,22 @@ int64_t xksm_change_counter(xksm *db);
  * its files and folder. */
 /* Write (or rewrite) the file of one agent-turn source; XKSM_EINVAL if it is not a turn. */
 xksm_status xksm_mirror_turn(xksm *db, const char *root, xksm_id source);
-/* Write the files of every agent turn that still has an active memory. */
+/* Write (or rewrite) the plain-text .md file of one standalone memory (notes / CLI / MCP). */
+xksm_status xksm_mirror_memory(xksm *db, const char *root, xksm_id mem_id);
+/* Write the plain-text .md files of every agent turn and standalone memory that is active. */
 xksm_status xksm_mirror_rebuild(xksm *db, const char *root, size_t *written);
+/* Reconcile plain-text .md files under root <-> Artichoke store (bidirectional zero-loss sync). */
+typedef struct xksm_md_sync_report {
+    size_t md_files;
+    uint64_t md_bytes;
+    size_t ingested_from_md;
+    size_t written_to_md;
+    size_t skipped_existing;
+    size_t errors;
+    double seconds;
+} xksm_md_sync_report;
+xksm_status xksm_md_sync(xksm *db, const char *root, uint32_t build_trigger,
+                         xksm_md_sync_report *rep);
 /* After deleting a memory: when no active memory of its turn remains, remove the turn file
  * and the turn source. */
 xksm_status xksm_mirror_prune(xksm *db, xksm_id source);
@@ -433,6 +447,11 @@ xksm_status xksm_vector_put(xksm *db, xksm_id memory, const char *model, const f
  * snippet. A model with no vectors gives zero hits. */
 xksm_status xksm_vector_search(xksm *db, const char *model, const float *q, size_t dim,
                                const xksm_vector_opts *opts, xksm_search_result *out);
+
+/* Rebuild orthogonal-rotated Q4 (64 B/vec) + 1-bit binary (16 B/vec) acceleration slabs
+ * from the canonical vectors.f16 slab (for D=128). Safe to call on existing stores. */
+xksm_status xksm_vector_rebuild_quant(xksm *db);
+int xksm_vector_has_quant(xksm *db);
 
 /* ---- semantic model (no neural network) ---------------------------------------------
  * Built from the store's own active memories: co-occurrence (harmonic window, frequency
@@ -564,12 +583,65 @@ void xksm_hybrid_free(xksm_hybrid_result *r);
 xksm_status xksm_semantic_recall(xksm *db, const char *text, const xksm_expand_opts *xo,
                                  const xksm_hybrid_opts *ho, xksm_hybrid_result *out);
 
+/* ---- Structured Multi-Order N-Gram & Dynamic Infini-Gram Recall (PTECA) ----------------- */
+typedef enum xksm_ngram_mode {
+    XKSM_NGRAM_MODE_BT = 0,   /* Structured recall from word bigrams + trigrams ONLY */
+    XKSM_NGRAM_MODE_FULL = 1  /* Full PTECA: bi + tri + quad + dynamic Infini-gram fusion */
+} xksm_ngram_mode;
+
+typedef struct xksm_ngram_opts {
+    xksm_ngram_mode mode;
+    const char *ns;           /* optional namespace filter */
+    const char *session;      /* optional session filter */
+    const char *cwd;          /* optional CWD for task compatibility C(d) boost */
+    size_t limit;             /* default 10 */
+    double recency_days;      /* freshness decay half-life in days (default 30.0) */
+    int bidirectional;        /* 1 = scan full token window bidirectionally (default 1) */
+} xksm_ngram_opts;
+
+typedef struct xksm_ngram_hit {
+    xksm_id id;
+    double score;             /* S'_i(d) = S_i(d) * F(d) * C(d) */
+    double raw_ngram_score;   /* S_i(d) = sum(w_o * R_o(d)) */
+    double freshness;         /* F(d) in (0, 1] */
+    double compat;            /* C(d) >= 1.0 */
+    uint32_t bi_hits;
+    uint32_t tri_hits;
+    uint32_t quad_hits;
+    uint32_t infini_hits;
+    uint32_t infini_max_len;  /* longest dynamic k_i-gram matched in this memory */
+    uint32_t infini_occ;      /* corpus occurrences of longest match (lower = rarer) */
+    uint32_t per_tok_embeds;  /* multi-order per-token F16 embeddings matched */
+} xksm_ngram_hit;
+
+typedef struct xksm_ngram_result {
+    xksm_ngram_hit *hits;
+    size_t count;
+    uint64_t query_tokens;
+    uint64_t per_tok_embeds_recalled;
+    uint64_t total_bi_hits;
+    uint64_t total_tri_hits;
+    uint64_t total_quad_hits;
+    uint64_t total_infini_hits;
+    uint32_t max_infini_len;
+} xksm_ngram_result;
+
+xksm_status xksm_ngram_recall(xksm *db, const char *text, const xksm_ngram_opts *opts,
+                              xksm_ngram_result *out);
+void xksm_ngram_free(xksm_ngram_result *r);
+
 /* ---- Tier-1 RAM record cache ------------------------------------------------------
  * Holds a percentage of the store's records, capacity = ceil(records * percent / 100),
  * percent 5..50 (default 25); filled on read, CLOCK eviction, evicted on delete. */
 #define XKSM_CACHE_PCT_MIN 5
 #define XKSM_CACHE_PCT_MAX 50
 #define XKSM_CACHE_PCT_DEFAULT 25
+#define XKSM_CACHE_MB_DEFAULT 256
+#define XKSM_CACHE_BYTES_DEFAULT ((size_t)XKSM_CACHE_MB_DEFAULT << 20) /* 256 MiB host RAM buffer */
+#define XKSM_L3_MB_MIN 1
+#define XKSM_L3_MB_MAX 32
+#define XKSM_L3_MB_DEFAULT 8
+#define XKSM_L3_BYTES_DEFAULT ((size_t)XKSM_L3_MB_DEFAULT << 20)       /* 8 MiB strict L3 hot buffer */
 
 typedef struct xksm_cache_info {
     int64_t records;     /* memories in the store */
@@ -577,7 +649,7 @@ typedef struct xksm_cache_info {
     uint32_t resident;   /* records currently cached */
     uint64_t hits, misses, evictions;
     size_t bytes;        /* RAM held by cached records */
-    size_t byte_limit;   /* 0 = no ceiling (default) */
+    size_t byte_limit;   /* host RAM ceiling in bytes (default 256 MiB; 0 = unlimited) */
     int percent;         /* 5..50 */
 } xksm_cache_info;
 
@@ -641,6 +713,9 @@ typedef struct xksm_config {
     int auto_rebuild_threshold;  /* 50..50000, default 500 */
     char github_repo[256];       /* optional OWNER/REPO */
     char backup_schedule[32];    /* "off", "hourly", "daily", "weekly" */
+    int cache_mb;                /* host RAM memory buffer in MiB (0 = unlimited, default 256) */
+    int l3_buffer_mb;            /* strict L3 cache hot vector buffer in MiB (1..32, default 8) */
+    char ngram_residency[16];    /* F16 n-gram table residency: "ram" (default) or "disk" */
 } xksm_config;
 
 /* Auto-detect host CPU core/thread topology (scales cleanly up to 64 cores / 128 threads). */
@@ -675,6 +750,170 @@ typedef struct xksm_engine_info {
 
 xksm_status xksm_engine_stats(xksm *db, xksm_engine_info *out);
 xksm_status xksm_lex_rebuild(xksm *db);
+
+/* Strict L3 hot-buffer ceiling (default 8 MiB) & F16 n-gram residency ("ram" | "disk", always F16) */
+size_t xksm_set_l3_budget(xksm *db, size_t bytes);
+size_t xksm_get_l3_budget(const xksm *db);
+xksm_status xksm_ngram_set_residency(xksm *db, const char *mode);
+const char *xksm_ngram_get_residency(const xksm *db);
+
+/* ---- Real-Time Cross-Process Telemetry & Hook Injection Monitor (telemetry.bin) ---------- */
+#define XKSM_HOOK_RING_CAP 64u
+#define XKSM_TELEMETRY_HIST 32u
+
+typedef struct xksm_telemetry {
+    /* Tiered memory hierarchy: 8 MiB L3 | 256 MiB Host RAM | Unlimited Disk */
+    uint64_t l3_budget_bytes;
+    uint64_t l3_hot_q4_bytes;
+    uint64_t l3_hot_slots;
+    uint64_t cold_stream_q4_bytes;
+    uint64_t ram_limit_bytes;
+    uint64_t ram_cache_bytes;
+    uint64_t ram_ngram_bytes;
+    uint64_t disk_total_bytes;
+    /* Vectorized semantic KV slabs & live scan counters */
+    uint64_t vec_f16_bytes;
+    uint64_t vec_q4_bytes;
+    uint64_t vec_q4n_bytes;
+    uint64_t vec_bin_bytes;
+    uint64_t scans_f16;
+    uint64_t scans_q4;
+    uint64_t scans_bin;
+    uint64_t q4_rescores;
+    uint64_t last_scan_us;
+    uint32_t last_scan_mode;     /* 0 = F16, 1 = Q4->F16, 2 = Bin->Q4->F16 */
+    uint32_t quant_ready;
+    /* Context-enhancing F16 n-grams (never Q4) */
+    uint64_t vocab_unigrams;
+    uint64_t vocab_bigrams;
+    uint64_t vocab_bytes;
+    uint64_t ngram_buckets;
+    uint64_t ngram_bytes;
+    uint64_t ngram_trained_words;
+    uint32_t ngram_in_ram;       /* 1 = pinned F16 in host RAM, 0 = on-disk mmap F16 */
+    uint32_t ngram_precision_bits; /* always 16 (IEEE-754 F16) */
+    uint64_t ngram_embed_calls;
+    uint64_t ngram_word_hits;
+    uint64_t ngram_oov_hits;
+    uint64_t ngram_bigram_hits;
+    uint64_t ngram_queries_enhanced;
+    uint64_t last_embed_us;
+    /* Hook injection ring summary + latency sparkline history */
+    uint64_t hook_inject_total;
+    uint32_t hook_ring_count;
+    uint32_t hook_ring_cap;
+    uint32_t recent_scan_us[XKSM_TELEMETRY_HIST];
+    uint32_t recent_hook_us[XKSM_TELEMETRY_HIST];
+    /* Live performance, throughput, I/O data rates & recall statistics */
+    uint64_t bytes_read_total;
+    uint64_t bytes_written_total;
+    uint64_t vec_slots_scanned_total;
+    uint64_t vec_scan_us_total;
+    uint64_t last_scan_slots;
+    uint64_t tokens_embedded_total;
+    uint64_t embed_us_total;
+    uint64_t recalls_total;
+    uint64_t recalls_injected;
+    uint64_t recall_hits_verbal;
+    uint64_t recall_hits_code;
+    uint64_t recall_mmr_drops;
+    uint64_t recall_gate_drops;
+    uint64_t recall_chars_total;
+    uint64_t recall_us_total;
+    uint64_t last_recall_us;
+    uint32_t recent_recall_us[XKSM_TELEMETRY_HIST];
+    /* Plain-text .md sync & live DB build monitor */
+    uint64_t md_files_total;
+    uint64_t md_bytes_total;
+    uint64_t md_synced_total;
+    uint64_t md_dirty_count;
+    int64_t md_last_sync_us;
+    uint32_t build_state;    /* 0=IDLE, 1=RUNNING, 2=OK, 3=ERROR */
+    uint32_t build_phase;    /* 0=idle, 1=scan_md, 2=reconcile, 3=semantic, 4=q4, 5=lex, 6=warm */
+    uint32_t build_trigger;  /* 0=manual, 1=login, 2=sync */
+    uint32_t build_pad;
+    uint64_t build_done;
+    uint64_t build_total;
+    int64_t build_started_us;
+    uint64_t build_last_ms;
+    uint64_t build_rate_ops_s;
+    uint64_t build_rate_kib_s;
+    /* Exact database, vocabulary, bigram, and dynamic F16 n-gram token counts */
+    uint64_t db_tokens_total;
+    uint64_t vocab_tokens_total;
+    uint64_t bigram_tokens_total;
+    uint64_t ngram_active_buckets;
+    uint64_t ngram_tokens_total;
+    uint64_t ngram_base_bytes;
+    /* Multi-order F16 word n-grams (mgrams.f16), dynamic Infini-gram (infini.idx) & PTECA */
+    uint64_t mgram_bigrams;
+    uint64_t mgram_trigrams;
+    uint64_t mgram_quadgrams;
+    uint64_t mgram_bytes;
+    uint64_t trigram_tokens_total;
+    uint64_t quadgram_tokens_total;
+    uint64_t infini_tokens_indexed;
+    uint64_t infini_docs_indexed;
+    uint64_t infini_bytes;
+    uint64_t infini_queries_total;
+    uint64_t infini_max_match_len;
+    uint64_t pteca_tokens_ingested;
+    uint64_t pteca_tokens_generated;
+    uint64_t pteca_per_tok_embeds_injected;
+    uint64_t pteca_per_tok_embeds_recalled;
+    uint64_t pteca_bi_hits;
+    uint64_t pteca_tri_hits;
+    uint64_t pteca_quad_hits;
+    uint64_t pteca_infini_hits;
+    /* KV-cache-safe append-only per-token augmentation counters */
+    uint64_t pteca_kv_prefix_preserved;
+    uint64_t pteca_kv_delta_skips;
+} xksm_telemetry;
+
+typedef struct xksm_hook_event {
+    uint64_t seq;
+    int64_t timestamp_us;
+    uint32_t latency_us;
+    uint32_t memories_injected;
+    uint32_t chars_injected;
+    uint32_t ngram_hits;
+    uint32_t bigram_hits;
+    uint32_t oov_hits;
+    uint32_t scan_mode;          /* 0 = F16, 1 = Q4->F16, 2 = Bin->Q4->F16 */
+    uint32_t payload_len;
+    uint32_t trigram_hits;
+    uint32_t quadgram_hits;
+    uint32_t infini_hits;
+    uint32_t infini_max_len;
+    uint32_t per_tok_injected;
+    uint32_t per_tok_recalled;
+    uint32_t kv_delta_skips;
+    char harness[24];
+    char event[32];
+    char session[64];
+    char query[256];
+    char payload[1596];
+} xksm_hook_event;
+
+xksm_status xksm_telemetry_get(xksm *db, xksm_telemetry *out);
+xksm_status xksm_hook_event_record(xksm *db, const xksm_hook_event *ev);
+xksm_status xksm_hook_events_read(xksm *db, xksm_hook_event *out, size_t cap, size_t *count_out);
+void xksm_telemetry_record_recall(xksm *db, uint64_t recall_us, uint64_t verbal_hits,
+                                  uint64_t code_hits, uint64_t mmr_drops, uint64_t gate_drops,
+                                  uint64_t chars_injected);
+void xksm_telemetry_record_pteca(xksm *db, uint64_t tok_ingested, uint64_t tok_generated,
+                                 uint64_t embeds_injected, uint64_t embeds_recalled,
+                                 uint64_t bi_hits, uint64_t tri_hits, uint64_t quad_hits,
+                                 uint64_t infini_hits, uint64_t infini_queries,
+                                 uint64_t infini_max_len);
+void xksm_telemetry_record_kv_cache(xksm *db, uint64_t prefix_preserved, uint64_t delta_skips);
+void xksm_telemetry_record_io(xksm *db, uint64_t bytes_read, uint64_t bytes_written);
+void xksm_telemetry_update_md_sync(xksm *db, uint64_t md_files, uint64_t md_bytes,
+                                   uint64_t md_synced, uint64_t md_dirty, int64_t sync_us);
+void xksm_telemetry_update_build(xksm *db, uint32_t state, uint32_t phase, uint32_t trigger,
+                                 uint64_t done, uint64_t total, int64_t started_us,
+                                 uint64_t last_ms, uint64_t rate_ops_s, uint64_t rate_kib_s);
+xksm_status xksm_warm_ram(xksm *db, size_t *loaded_records, size_t *loaded_bytes);
 
 /* ---- Phase 12: Adaptive Cost Scheduler & Retrieval Controller -----------------------
  * Continuously measures real per-stage latency (EWMA microseconds) across Artichoke's

@@ -18,6 +18,7 @@ static int usage(FILE *out, int code)
           "       xksm port [store] <file>         record the semantic port in the store\n"
           "       xksm recall [store] [--since T] [--before T] [--as-of T] [--budget-ms N]\n"
           "                   [--recency-days D] <words>...\n"
+          "       xksm ngram-recall [--mode bt|full] [--ns NS] [--session S] [--cwd D] [--limit K] <words>...\n"
           "lifecycle, temporal validity, consolidation & adaptive scheduler (Phases 7 & 12):\n"
           "       xksm supersede [store] <OLD_ID> [--effective T] <TEXT...>\n"
           "       xksm lineage [store] <ID>        validity window and supersession chain\n"
@@ -25,6 +26,7 @@ static int usage(FILE *out, int code)
           "       xksm consolidate [store] [--ns NS] [--min-cos F] [--expire-working-days D] [--apply]\n"
           "       xksm sched [store] [--calibrate] per-stage EWMA cost model and SIMD crossover\n"
           "       xksm lex-rebuild [store]         rebuild lex.inv inverted index and clear tail scan\n"
+          "       xksm vec-quant [store]           rebuild rotated Q4 (64 B/vec) + 1-bit binary vector slabs\n"
           "backup, CNSA 2.0 encrypted backup/export, sync, diagnostics:\n"
           "       xksm backup [--to DIR] [--split-mb N] [--verify DIR] [--github [OWNER/REPO]]\n"
           "                   [--encrypt [--pq-pub F | --pq-key F | --key-file F | --passphrase-file F]]\n"
@@ -493,6 +495,10 @@ int main(int argc, char **argv)
             return xksm_cli_verify();
         if (!strcmp(cmd, "mirror") && argc == 2)
             return xksm_cli_mirror();
+        if (!strcmp(cmd, "sync-md") && argc == 2)
+            return xksm_cli_sync_md();
+        if (!strcmp(cmd, "login-build") || !strcmp(cmd, "rebuild-from-md"))
+            return xksm_cli_login_build(argc - 2, argv + 2);
         if (!strcmp(cmd, "sessions"))
             return xksm_cli_sessions(argc >= 3 ? argv[2] : NULL);
         if (!strcmp(cmd, "forget") && argc == 4)
@@ -531,11 +537,12 @@ int main(int argc, char **argv)
         xksm_engine_info ei;
         xksm_engine_stats(x, &ei);
         printf("store %s: engine %s, schema %d (library %s, simd %s), %lld memories, "
-               "vectors %llu (%.2f MiB F16), threads %d/%d, RAM cache capacity %u\n",
+               "vectors %llu (%.2f MiB F16, quant %s), threads %d/%d, RAM buffer %.0f MiB (on-disk unlimited)\n",
                sp, ei.engine, xksm_schema_version(x), xksm_version(), ei.simd,
                (long long)ci.records, (unsigned long long)ei.vec_count,
-               (double)ei.vec_slab_bytes / (1024.0 * 1024.0), xksm_get_threads(x),
-               xksm_get_embed_threads(x), ci.capacity);
+               (double)ei.vec_slab_bytes / (1024.0 * 1024.0),
+               xksm_vector_has_quant(x) ? "q4+bin" : "f16-only", xksm_get_threads(x),
+               xksm_get_embed_threads(x), (double)ci.byte_limit / (1024.0 * 1024.0));
         xksm_close(x);
         return 0;
     }
@@ -551,15 +558,28 @@ int main(int argc, char **argv)
         xksm_cache_stats(x, &ci);
         xksm_engine_info ei;
         xksm_engine_stats(x, &ei);
+        xksm_telemetry tm = {0};
+        (void)xksm_telemetry_get(x, &tm);
         printf("store %s: engine %s, schema %d (library %s, simd %s), %lld memories, "
-               "vectors %llu (%.2f MiB F16), vocab %llu, lex %.2f MiB, disk %.2f MiB, "
-               "threads %d/%d, RAM cache capacity %u\n",
+               "db_tokens %llu, vectors %llu (%.2f MiB F16, quant %s), "
+               "vocab %llu (%llu uni + %llu bg, %llu tokens), "
+               "ngrams F16 %.2f MiB (%llu/%llu buckets, %llu tokens, %s), "
+               "lex %.2f MiB, disk %.2f MiB (unlimited), "
+               "threads %d/%d, L3 buffer %.0f MiB, RAM buffer %.0f MiB\n",
                sp, ei.engine, xksm_schema_version(x), xksm_version(), ei.simd,
-               (long long)ci.records, (unsigned long long)ei.vec_count,
-               (double)ei.vec_slab_bytes / (1024.0 * 1024.0), (unsigned long long)ei.vocab_words,
-               (double)ei.lex_bytes / (1024.0 * 1024.0),
+               (long long)ci.records, (unsigned long long)tm.db_tokens_total,
+               (unsigned long long)ei.vec_count,
+               (double)ei.vec_slab_bytes / (1024.0 * 1024.0),
+               xksm_vector_has_quant(x) ? "q4+bin" : "f16-only", (unsigned long long)ei.vocab_words,
+               (unsigned long long)tm.vocab_unigrams, (unsigned long long)tm.vocab_bigrams,
+               (unsigned long long)tm.vocab_tokens_total,
+               (double)tm.ngram_bytes / (1024.0 * 1024.0),
+               (unsigned long long)tm.ngram_active_buckets, (unsigned long long)tm.ngram_buckets,
+               (unsigned long long)tm.ngram_tokens_total,
+               tm.ngram_in_ram ? "ram" : "disk", (double)ei.lex_bytes / (1024.0 * 1024.0),
                (double)ei.total_disk_bytes / (1024.0 * 1024.0), xksm_get_threads(x),
-               xksm_get_embed_threads(x), ci.capacity);
+               xksm_get_embed_threads(x), (double)tm.l3_budget_bytes / (1024.0 * 1024.0),
+               (double)ci.byte_limit / (1024.0 * 1024.0));
         xksm_close(x);
         return 0;
     }
@@ -710,6 +730,29 @@ int main(int argc, char **argv)
         xksm_close(x);
         return rc;
     }
+    if (!strcmp(cmd, "vec-quant") && (argc == 2 || argc == 3)) {
+        const char *sp = argc == 3 ? argv[2] : def_store;
+        if (argc == 2 && !xksm_cli_default_store(def_store, sizeof def_store, 0)) {
+            fprintf(stderr, "xksm: no store path (set XKSM_STORE or HOME)\n");
+            return 1;
+        }
+        if (open_existing_or_report(sp, &x))
+            return 1;
+        int rc = xksm_vector_rebuild_quant(x) != XKSM_OK;
+        if (rc)
+            fprintf(stderr, "xksm: %s\n", xksm_errmsg(x));
+        else {
+            xksm_engine_info ei = {0};
+            xksm_engine_stats(x, &ei);
+            printf("vectors quantized: %llu slots (Q4 64 B/vec + 1-bit binary 16 B/vec, ready=%s)\n",
+                   (unsigned long long)ei.memories_slots,
+                   xksm_vector_has_quant(x) ? "yes" : "no");
+        }
+        xksm_close(x);
+        return rc;
+    }
+    if (!strcmp(cmd, "ngram-recall"))
+        return xksm_cli_ngram_recall(argc - 2, argv + 2);
     if (!strcmp(cmd, "import") && argc >= 4) {
         if (open_or_report(argv[2], &x))
             return 1;

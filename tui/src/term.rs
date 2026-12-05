@@ -877,6 +877,7 @@ mod tests {
     #[test]
     fn flush_emits_only_changes() {
         let mut s = Screen::headless(10, 3);
+        s.no_color = false;
         s.text(0, 0, "hi", 10, Style::default());
         s.flush();
         assert!(!s.last_output().is_empty()); /* first frame: everything */

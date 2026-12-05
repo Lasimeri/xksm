@@ -1,5 +1,5 @@
 ┌ XKS-Memory  [all harnesses]  13 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sessions | 2 Recall | 3 Memories | 4 Engine | 5 Store | 6 Backup | 7 Harnesses | 8 Config                                                                                                          │
+│ 1 Sess | 2 Recall | 3 Mems | 4 Eng+Hook | 5 Store | 6 Backup | 7 Agents | 8 Config                                                                                                                   │
 └─────────┌ memory 13  |  2026-11-05 14:03:00.000 +00:00  |  notes  |  -  |  session - ──────────────────────────────────────────────────────────────────────────────────────────────────────┐─────────┘
 ┌ Namespac│memory SHA-256  5072cd109744970e10ef30364a36dbc810e66121fbf8bd07eeca18b12dd70725  verified: text hashes to it                                                                     │─────────┐
 │  claude-│memory SHA3-512 3c3c65ad5e2ffebd88f346b29d6f0daf5a425e8b6e2d8101b57f57654dbbbb97aa4afebef61a664f3e3f71696ae49dc910f31cd885de93b1b7af931e1bd0e20f  verified                        │         │
@@ -50,7 +50,7 @@ notes: 1 memories shown, newest first
 j k / PgUp PgDn scroll  y copy text  d delete this memory  Esc close
 --- styles
 0: 0+1=9,0 1+87=9,0,b 88+112=9,0
-1: 0+1=9,0 12+3=9,0 23+3=9,0 26+10=7,0,b 36+3=9,0 47+3=9,0 57+3=9,0 68+3=9,0 82+3=9,0 199+1=9,0
+1: 0+1=9,0 8+3=9,0 19+3=9,0 22+6=7,0,b 28+3=9,0 41+3=9,0 51+3=9,0 62+3=9,0 73+3=9,0 199+1=9,0
 2: 0+11=9,0 11+76=9,0,b 87+113=9,0
 3: 0+1=9,0 1+9=9,0,b 10+17=9,0 91+29=3,0 189+11=9,0
 4: 0+1=9,0 3+7=7,0 10+17=9,0 155+10=3,0 189+1=9,0 190+9=0,9 199+1=9,0

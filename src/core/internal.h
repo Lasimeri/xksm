@@ -8,7 +8,7 @@
 
 #include <stdio.h>
 
-#define XKSM_MAX_TEXT ((size_t)16 << 20) /* 16 MiB per memory; larger input is chunked */
+#define XKSM_MAX_TEXT ((size_t)0) /* 0 = unlimited on-disk memory text size */
 
 struct xksm {
     art_db *art;                  /* Artichoke zero-SQLite on-disk vector+BM25 engine */

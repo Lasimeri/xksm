@@ -35,11 +35,11 @@ across `96,910` real memories (`96,893` active 128-dim vectors).
 
 | Question | Answer |
 |---|---|
-| What embeds memories? | A count-based semantic model learned from the store's own memories: PPMI over word co-occurrence, factored by randomized SVD into 128-dimension word vectors (`vocab.f16`); a memory vector is the SIF-weighted average of its word vectors with the first principal component removed, stored in `vectors.f16`. No neural network. |
-| Where does that run? | On the host CPU (4-tier runtime CPUID F16 VEX SIMD: `avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`, 4-core embedding pool + 4-core recall pool). An OpenCL GPU path exists for rSVD and is opt-in. |
+| What embeds memories? | A count-based semantic model learned from the store's own memories: PPMI over unigrams + up to `32,768` recurring word bigrams (`w1\x1fw2`), factored by randomized SVD into 128-dim vectors (`vocab.f16`), plus FastText-style character `3..5`-gram subword embeddings (`ngrams.f16`, `32,768` buckets x `128` F16, 6-epoch SGD against real rSVD word vectors). Context-enhancing n-grams always stay in IEEE-754 F16 (optionally in Host RAM or on-disk mmap, never Q4) and actively fuse with both in-vocab content words (`0.85` vocab + `0.15` F16 subword) and OOV words. No neural network. |
+| Where does that run? | On the host CPU with adaptive SIMD dispatch (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`): exact F16 direct on small stores (`< 8,192` slots), 2-round RWHT Orthogonal-Rotated Q4 (`64 B/vec`, `vpmaddubsw`) -> exact F16 top-K rescore on `8k..500k` slots (strict `8 MiB` L3 hot buffer + NTA cold streaming), and 3-stage 1-bit Binary (`16 B/vec`, `popcntll`) -> Q4 -> exact F16 above `500k` slots. |
 | What does the embedding model do? | It is run once, offline, to produce the **semantic port**: a static table of 434,204 word vectors (1,339,261,952 bytes). After that the model is not needed. |
-| What happens at query time? | Hybrid recall: native `lex.inv` Okapi BM25 over the typed query (`1.022 ms/query`, `5.7x` faster than FTS5), fused via RRF (`k = 60`) with a direct L3-resident F16 VEX vector scan (`0.442 ms/query`, `56.06 GFLOP/s` on 4 threads) over the port-expanded query, followed by per-session cap, MMR cosine dedup, recency weighting, and optional time bounds. |
-| How accurate is F16 VEX vs F32? | Over 100 queries on `96,893` active 128-dim vectors: `max \|dcos\| = 0.000189`, `Recall@10 = 0.9960`. Native `lex.inv` BM25 achieves `94.0%` top-10 overlap against SQLite FTS5. |
+| What happens at query time? | Hybrid recall: native `lex.inv` Okapi BM25 over the typed query (`1.022 ms/query`, `5.7x` faster than FTS5), fused via RRF (`k = 60`) with an adaptive Q4/F16 vector scan (`0.315 ms/query` 8T on `133,801` live memories, `1.90x` faster than brute-force F16 at `1.0000` Recall@10 and `1.19e-07` max diff) over the F16 n-gram + bigram + port-expanded query, followed by per-session cap, MMR cosine dedup, recency weighting, and optional time bounds. |
+| How accurate is Q4 -> exact F16 vs brute-force F16? | Over live `133,801`-vector queries: `Recall@10 = 1.0000` (`200/200` exact top-10 ID match), `max |dcos| = 1.19e-07` (exact F16 rescore). RWHT orthogonality error: `1.192e-07`; Q4 cosine MAE: `0.00786`. Native `lex.inv` BM25 achieves `94.0%` top-10 overlap against SQLite FTS5. |
 | Does query time touch llama.cpp, GGUF, or SQLite? | No. Zero neural models and zero `libsqlite3` linkage in `libxksm`, `xksm`, and `xksm-tui`. |
 
 ## 2. Rules the design follows
@@ -457,8 +457,7 @@ void        xksm_hybrid_free(xksm_hybrid_result *r);
   kana); CJK requires a dedicated segmenter or word list.
 - **Paraphrase ceiling:** static word expansion cannot bridge completely disjoint phrasings as
   far as a live neural encoder, which remains excluded at query time by design.
-- **ARM64 NEON F16 SIMD:** x86_64 covers 4 tiers (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` ->
-  `scalar`); ARM64 currently uses the portable C17 `scalar` tier.
+- **x86_64 Host-CPU SIMD Tiers:** x86_64 covers 4 runtime-dispatched tiers (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`).
 
 ## 15. Decision history
 

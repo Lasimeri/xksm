@@ -514,15 +514,85 @@ choice.
   recovery on a clean host via `gh auth login && xksm restore --github` with zero memorized
   passphrases.
 
-## D36. Persistent `config.ini` and complete 8-tab self-sufficient Rust TUI (`v0.6.0`)
+## D36. Persistent `config.ini` and complete 9-tab real-time Rust TUI (`v0.6.0`-`v0.7.0`)
 
 - **Shared configuration (`src/core/config.c`):** `~/.config/xks-memory/config.ini` persists
-  all 16 tuning parameters (`turn_recall_min`, `turn_recall_max`, `turn_recall_k`,
-  `turn_recall_budget`, `turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`,
-  `mmr_max_cos`, `recency_days`, `cross_harness`, `threads`, `embed_threads`, `cache_percent`,
-  `auto_rebuild_threshold`, `github_repo`, `backup_schedule`) across CLI, hooks, MCP, and TUI,
-  with environment variables overriding `config.ini`.
-- **8-tab Rust TUI (`tui/`, zero external crates, MSRV 1.75, zero SQLite linkage):** expanded
-  from 6 to 8 tabs so zero LLM setup or shell scripting is ever needed: `1 Sessions`,
-  `2 Recall & Explain`, `3 Memories`, `4 Semantic & Engine`, `5 Store & Migration`,
-  `6 Backup, CNSA 2.0 & Sync`, `7 Harnesses & Setup`, and `8 Config & Tuning`.
+  all 20 tuning parameters (including `cache_mb = 256`, `l3_buffer_mb = 8`, `ngram_residency = ram`,
+  `turn_recall_*`, `max_per_session`, `mmr_max_cos`, `recency_days`, `cross_harness`, `threads`,
+  `embed_threads`, `cache_percent`, `auto_rebuild_threshold`, `github_repo`, `backup_schedule`)
+  across CLI, hooks, MCP, and TUI, with environment variables overriding `config.ini`.
+- **9-tab Rust TUI (`tui/`, zero external crates, MSRV 1.75, zero SQLite linkage):**
+  `1 Sess`, `2 Recall`, `3 Mems`, `4 Engine`, `5 Store`, `6 Backup`, `7 Agents`, `8 Config`,
+  and `9 Hooks`. Header fits `74 <= 78` columns on 80-column terminals.
+
+## D37. Strict `8 MiB` L3 buffer, `256 MiB` Host RAM cache, and Unlimited Disk (`v0.7.0`)
+
+- **Why `8 MiB` L3:** A full 32 MiB CPU L3 cache is shared across all active cores, OS pages,
+  host applications, and adjacent memory slabs. Attempting to occupy 24-32 MiB of L3 causes
+  constant conflict evictions. Hard-capping the hot Q4+Q4n working set at `l3_buffer_mb = 8`
+  (`XKSM_L3_BYTES_DEFAULT = 8 MiB`, `123,361` hot slots at `68 B/slot`) preserves L3 residency
+  for the newest working set.
+- **Enforcement (`src/artichoke/artichoke_store.c`, `src/vector/store.c`):**
+  `art_set_l3_budget()` applies `POSIX_MADV_WILLNEED` to the newest `<= 8 MiB` tail of
+  `vectors.q4`/`vectors.q4n` and `POSIX_MADV_SEQUENTIAL` to older overflow slots. Inside
+  `vec_scan_q4_worker()`, hot slots (`s >= hot_start`) prefetch with temporal locality 3
+  (`_MM_HINT_T0`), while cold overflow slots (`s < hot_start`) stream via non-temporal
+  locality 0 (`_MM_HINT_NTA`) so scanning cold history cannot evict the `8 MiB` hot tail.
+- **Host RAM & Disk:** Tier-1 Host RAM buffer defaults to `cache_mb = 256` (`256 MiB`);
+  on-disk storage defaults to unlimited (`XKSM_MAX_SOURCE = 0`, `XKSM_MAX_TEXT = 0`) under
+  `~/XKS-memories/.index/agents.art`.
+
+## D38. Adaptive RWHT Orthogonal-Rotated Q4 + 1-Bit Binary KV Vector Engine (`v0.7.0`)
+
+- **Orthogonal rotation (`src/vector/quant.c`):** Each 128-dim unit vector passes through a
+  deterministic `128x128` Randomized Walsh-Hadamard Transform (`RWHT`, exact orthonormal
+  `Q = H * D`, zero stored matrix, `O(D log D)` butterfly) to crush outlier coordinates before
+  symmetric 4-bit quantization (`vectors.q4`, `64 B/vec` + `vectors.q4n`, `4 B/vec`) and 1-bit
+  sign packing (`vectors.bin`, `16 B/vec`).
+- **Adaptive crossover (`src/vector/store.c`):** Where F16 outperforms Q4 (`active <= 32,768`),
+  `XKSM_VEC_SCAN=auto` stays on the F16 VEX slab. Above `32,768` vectors, it scans rotated Q4
+  via AVX2 `vpmaddubsw`/`vpmaddwd` and exact-rescores the top candidate shortlist against
+  `vectors.f16` (per-worker floor `max(limit * 4, ceil(512 / nw), 128)` so 1T and multi-thread
+  produce identical `Recall@10`).
+
+## D39. Active Context-Enhancing F16 N-Grams (Never Q4) & Live `telemetry.bin` (`v0.7.0`)
+
+- **Strictly F16 & Dynamic `64 MiB` Base Growth (`ngrams.f16`):** Character 3-5-gram subword
+  embeddings start at **`64.00 MiB` base** (`262,144` buckets x `128` IEEE-754 F16) and
+  dynamically double (`64 -> 128 -> 256 MiB+`) whenever active bucket fill crosses `75%` as
+  memories accumulate; kept strictly in F16 and NEVER quantized to Q4, persisting exact
+  `active_buckets` and `total_ngram_tokens` in `art_ngram_hdr`. Word bigrams scale dynamically
+  (`32,768 + vocab/3`) in `vocab.f16`, and all Artichoke vector/Q4/Bin/BM25 slabs grow dynamically.
+- **DB + F16 N-Gram Exclusive Recall & `omp` `tool_call` Pre-Hook:** Injected context comes
+  strictly from Artichoke DB + F16 n-grams (never reads plain-text `.md` files during recall).
+  `omp` wires `tool_call` (`PreToolUse`, non-blocking `4000 ms` guard) alongside `before_agent_start`,
+  error-inclusive `tool_result`, and every-turn `context` (`PreTurn`).
+- **RAM or Disk residency (`ngram_residency = ram|disk`):** Loads the `8.00 MiB` F16 table into
+  Host RAM (`ram`) or maps it zero-copy from disk (`disk`), bit-identical (`memcmp == 0`) across
+  both modes and toggleable live via `N` in TUI Tab 4.
+- **Active fusion on every embed:** In-vocab content words (`len >= 4`, non-stop) blend
+  `0.85 * vocab_f16 + 0.15 * norm(ngram_f16)`; OOV words (`len >= 3`) contribute
+  `0.85 * norm(ngram_f16)`; adjacent word bigrams contribute `0.50 * sif * bigram_f16`.
+- **Lock-free cross-process `telemetry.bin` (v2):** `4096 B` `ARTTLM01` v2 atomic header
+  (real-time throughput `GFLOP/s`/`Mvec/s`, read/write byte counters, recall hit/verbal/code/MMR/gate
+  stats, plain-text `.md` sync parity, and live 6-phase DB build progress) + `64 x 2048 B` hook
+  injection ring (`135,168 B` total) feeds Tab `4 Engine` and Tab `9 Hooks` without locks.
+
+## D40. Plain-Text `.md` Source of Truth, `systemd --user` Login Build & 5-Harness Coherence (`v0.7.0`)
+
+- **Zero-data-loss durability (`src/core/mirror.c`):** Every logged turn AND standalone memory
+  is written atomically (`temp + fsync + rename`) as plain-text `.md` under `~/XKS-memories`
+  and actively synced with the Host RAM cache and Artichoke DB. `xksm login-build --warm-ram`
+  (wired into `systemd --user xksm-login-build.service` on `default.target`) verifies/rebuilds
+  the entire DB from `.md` on every login after restart or crash, streams live progress to
+  Tab `4 Engine`, and warms `256 MiB` Host RAM + `8 MiB` L3.
+- **Paired Backup & Decrypt TUI (`tui/src/main.rs`):** Tab `6 Backup` pairs
+  `[1] Backup & Encrypt` with `[2] Decrypt & Import` (`Left`/`Right`/`Space`) for symmetric
+  `XKSMENC3` encryption, decryption, GitHub `-keys` escrow restore, file/dir import, and `.md`
+  reconciliation, with zero `#[allow(dead_code)]` across the entire Rust crate.
+- **Every-turn contextual coherence (`cli/harness.c`, `integrations/omp/xks-memory.ts`):**
+  Every harness (`omp` `before_agent_start`/`tool_result`/`context` `PreTurn`, `agy`
+  `PreInvocation`, `claude-code`, `codex`, `cursor`) reads the current turn plus recent context
+  before model execution, strips nested wrappers (`sanitize_excerpt`), snaps cuts to coherent
+  boundaries (`coherent_cut`), and scales recall count/budget dynamically by candidate density
+  and semantic relevance. Pure x86_64 host-CPU target.

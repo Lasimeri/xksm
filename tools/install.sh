@@ -224,9 +224,9 @@ if [ "$run_tests" = 1 ]; then
     tail -n 3 "$build/test.log" | sed -n 1p
 else
     if [ "$build_tui" = 1 ]; then
-        cmake --build "$build" --parallel --target xksm_cli xksm xksm_tui
+        cmake --build "$build" --parallel --target xksm_cli artichoke_cli xksm xksm_tui
     else
-        cmake --build "$build" --parallel --target xksm_cli xksm
+        cmake --build "$build" --parallel --target xksm_cli artichoke_cli xksm
     fi
 fi
 
@@ -258,6 +258,9 @@ if [ ! -f "$cfg_file" ]; then
 turn_recall_min = 1
 turn_recall_max = 8
 turn_recall_k = 0
+cache_mb = 256
+l3_buffer_mb = 8
+ngram_residency = ram
 turn_recall_budget = 4800
 turn_recall_floor = 0.0080
 turn_recall_cooldown = 0
@@ -601,6 +604,21 @@ if [ "$codex_reg" = 1 ] && { have codex || [ -d "$HOME/.codex" ]; }; then
         fi
     fi
     echo "  wired codex hooks: $cdx_dst"
+fi
+
+# ---- systemd --user login build, plain-text .md sync & RAM warmup service ------------------
+if [ -f "$src/integrations/systemd/xksm-login-build.service" ]; then
+    sd_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$sd_dir"
+    sed "s|%h/.local/bin/xksm|$bin|g" "$src/integrations/systemd/xksm-login-build.service" > "$sd_dir/xksm-login-build.service"
+    chmod 644 "$sd_dir/xksm-login-build.service"
+    echo "== installed systemd user service: $sd_dir/xksm-login-build.service"
+    if have systemctl; then
+        systemctl --user daemon-reload > /dev/null 2>&1 || true
+        if systemctl --user enable xksm-login-build.service > /dev/null 2>&1; then
+            echo "  enabled xksm-login-build.service (runs on every login after restart/crash)"
+        fi
+    fi
 fi
 
 if [ "$backfill" = 1 ]; then

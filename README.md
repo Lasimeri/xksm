@@ -8,32 +8,62 @@ leaves your machine unless you explicitly run a private, post-quantum encrypted 
 - **Artichoke Zero-SQLite Engine (`v0.6.0`):** Pure C17 library `libxksm` (`include/xksm.h`)
   backed by **Artichoke**, a custom on-disk vectorized semantic database (`agents.art/`) with
   double-buffered 4 KiB MVCC ping-pong superblocks (`super.0`/`super.1`) authenticated by FIPS
-  202 `SHA3-512`, 64-byte cache-line-aligned IEEE-754 F16 vector slabs (`vectors.f16`), native
-  Okapi BM25 inverted index (`lex.inv`), and physical zero-overwrite secure-delete on
-  `text.slab`. Runtime binaries (`xksm`, `xksm-tui`, `libxksm.a`) have **zero SQLite
-  dependency** (`ldd` clean; static `musl` Linux builds need no SQLite amalgamation).
-- **4-Tier Runtime F16 VEX SIMD Dispatch:** Runtime CPUID selects `avx2+fma+f16c` (256-bit VEX
-  `vcvtph2ps` + 4-way unrolled `vfmadd231ps` + 4-row simultaneous `art_dot4_f16_f32` + software
-  prefetch) -> `sse3+f16c` -> `sse3` -> portable C17 `scalar`, alongside SHA-NI SHA-256,
-  AVX2 8-block ChaCha20-Poly1305, and two 4-core POSIX thread pools. Zero specialized accelerator
-  hardware required.
+  202 `SHA3-512`, tiered memory governance (**strict `8 MiB` L3 hot vector buffer** so peer
+  workloads never evict hot cache lines, **`256 MiB` host RAM buffer** for record cache +
+  optional F16 n-grams, and **unlimited on-disk storage**), orthogonal-rotated Q4 (`64 B/vec`)
+  + 1-bit binary (`16 B/vec`) KV vector slabs paired with canonical IEEE-754 F16 (`vectors.f16`),
+  native Okapi BM25 inverted index (`lex.inv`), cross-process real-time telemetry (`telemetry.bin`),
+  and physical zero-overwrite secure-delete on `text.slab`. Runtime binaries (`xksm`, `xksm-tui`,
+  `libxksm.a`) have **zero SQLite dependency** (`ldd` clean; static `musl` Linux builds need no
+  SQLite amalgamation).
+- **Adaptive F16 / Rotated Q4 / 1-Bit Binary VEX SIMD Dispatch:** Runtime CPUID selects
+  `avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> portable C17 `scalar`. Vector scans automatically
+  use **exact F16 directly** wherever F16 outperforms Q4 (`< 8,192` slots, non-AVX2 CPUs,
+  `dim != 128`, `limit > 512`, or `XKSM_FORCE_F16`), switch to **2-round RWHT Orthogonal-Rotated
+  Q4 (`vpmaddubsw`) -> exact F16 top-K rescore** on `8,192..500,000` slots (`1.90x` faster on 8T
+  at `1.0000` Recall@10, `1.19e-07` max diff), and engage **3-stage 1-bit Binary (`popcntll`) ->
+  Q4 -> exact F16** above `500,000` slots, while streaming cold overflow beyond the `8 MiB` L3
+  window via non-temporal prefetch (`_MM_HINT_NTA`).
+- **Real Dynamic F16 N-Gram Embeddings (`64 MiB` Base -> Auto-Doubling 2x, Never Q4):** Recurring
+  non-stop word bigrams (`w1\x1fw2`) scale dynamically with vocabulary size (`32,768 + vocab/3`,
+  no fixed 32k cap; `98,936` bigrams on the live `171k` store) via PPMI + rSVD inside `vocab.f16`,
+  and FastText-style character `3..5`-gram subword embeddings (`ngrams.f16`, **`64.00 MiB` base** =
+  `262,144` buckets x `128` IEEE-754 F16, dynamically doubling `64 -> 128 -> 256 MiB+` whenever
+  active bucket fill exceeds `75%`; live store auto-scaled to **`128.00 MiB`**, `281,624/524,288`
+  buckets = `53.7%` fill, **`232.03M` character n-gram tokens**) are trained via 6-epoch SGD directly
+  against real rSVD word vectors. Context-enhancing F16 n-grams live optionally in **pinned Host RAM
+  (`ngram_residency = ram`) or on-disk mmap (`ngram_residency = disk`)**, always stay in **IEEE-754
+  F16** (never Q4), and actively enhance both in-vocab content words and OOV identifiers. All database
+  slabs, embeddings, vocabulary, bigrams, and n-grams grow dynamically as memories are added.
 - **Post-Quantum Backups & Sync (ML-KEM-1024 + ChaCha20-Poly1305):** Pure C17 zero-dependency
   `ML-KEM-1024` (FIPS 203, Category 5) + `ChaCha20-Poly1305` (RFC 8439, AVX2 8-block SIMD) +
   `SHA3-512` (`XKSMENC3` container) over single-file `.art`
   archive snapshots (`ARTARC01` + `SHA3-512` trailer), with zero-password GitHub private key
   escrow (`<owner>/<repo>-keys`), bi-directional `xksm sync`, encrypted disk exports, and
   automated backup scheduling.
-- **Agents:** Claude Code plugin (hooks + MCP), Antigravity CLI (`agy`) native plugin (hooks +
-  MCP + skill), `omp` extension (per-turn hooks + MCP), Cursor 3.30+ hooks, and generic CLI
-  commands for any other harness. Every harness is strictly isolated in its own namespace by
-  default, with opt-in cross-harness recall (`cross_harness = off|project|all`).
-- **Interfaces:** `xksm` CLI, standalone `artichoke` SQLite->Artichoke migration & parity tool,
-  and the complete **8-tab self-sufficient Rust TUI** (`xksm-tui`, MSRV 1.75, zero third-party
-  crates, zero SQLite linkage) covering sessions, recall/explain, memories, semantic engine,
-  store migration, CNSA 2.0 backup/sync, one-key harness setup, and live `config.ini` tuning.
-- **Embedding:** count-based PPMI + randomized SVD word-vector table (`vocab.f16`) learned from
-  your own store, plus an optional offline "semantic port" of static word relations. Zero neural
-  models run at query time ([docs/EMBEDDING.md](docs/EMBEDDING.md)).
+- **Zero-Data-Loss Plain-Text `.md` Source of Truth & Login Rebuild Service:** Every logged turn
+  and standalone note is persisted atomically (`temp + fsync + rename`) as plain-text `.md` inside
+  `~/XKS-memories` and actively synced with Host RAM and Artichoke (`xksm sync-md` / `xksm login-build`).
+  `tools/install.sh` installs and enables `systemd --user xksm-login-build.service` (`WantedBy=default.target`)
+  so every login after a restart or crash verifies/rebuilds the DB from `.md` and warms RAM + L3.
+- **Agents (Every-Turn Dynamic Pre-Call Recall):** Claude Code plugin (hooks + MCP), Antigravity
+  CLI (`agy`) native plugin (`PreInvocation` + MCP + skill), `omp` extension (`before_agent_start` +
+  error-inclusive `tool_result` + every-turn `context` `PreTurn` + MCP), Codex CLI hooks + MCP,
+  Cursor 3.30+ hooks, and generic CLI commands for any other harness. Every turn reads both current
+  input and recent conversation context, strips nested wrappers, cuts at coherent boundaries, and
+  returns a dynamically sized `<xks-memory-reference>` block before model execution.
+- **Interfaces (Pure x86_64):** `xksm` CLI, standalone `artichoke` SQLite->Artichoke migration &
+  parity tool, and the complete **9-tab self-sufficient Rust TUI** (`xksm-tui`, zero third-party
+  crates, zero `allow(dead_code)`, zero Clippy warnings, zero SQLite linkage) featuring:
+  - **Tab 4 `Engine`**: real-time `8 MiB` L3 / `256 MiB` RAM / live `/proc` Host RAM / Unlimited
+    Disk gauges, `GFLOP/s` & `Mvec/s` scan throughput, rolling Read/Write I/O rates, Recall
+    statistics (hit rate, verbal/code pools, MMR & gate drops, avg chars, 32-sample Scan/Recall/Hook
+    sparklines), F16 n-gram `RAM <-> Disk` `N` toggle, and live **DB Build & Login Service Monitor**.
+  - **Tab 6 `Backup`**: paired **`[1] Backup & Encrypt`** and **`[2] Decrypt & Import`** sub-pages
+    (`Left`/`Right`/`Space`) for symmetric `XKSMENC3` encryption, `.enc` decryption, file/dir import,
+    local/GitHub `-keys` escrow restore, merge, and `.md` sync.
+  - **Tab 9 `Hooks`**: live cross-process Hook Injection Monitor inspecting every hook's exact
+    injected context payload across all harnesses.
 
 ## Quickstart (3 steps)
 
@@ -51,8 +81,9 @@ artichoke port ~/XKS-memories/.index/agents.xksm ~/XKS-memories/.index/agents.ar
 artichoke verify-parity ~/XKS-memories/.index/agents.xksm ~/XKS-memories/.index/agents.art --queries 100
 ```
 
-Or launch `xksm-tui` directly and drive every workflow (migration, harness setup, CNSA 2.0
-backup/sync, config tuning) from its 8 interactive tabs with zero LLM setup required.
+Or launch `xksm-tui` directly and drive every workflow (migration, real-time Engine/N-Gram/Q4
+telemetry, live Hook Injection monitoring, harness setup, CNSA 2.0 backup/sync, config tuning)
+from its 9 interactive tabs with zero LLM setup required.
 
 Uninstall cleanly at any time (never touches your memories in `~/XKS-memories`):
 
@@ -69,7 +100,7 @@ tools/install.sh --uninstall
 5. [Migration from SQLite (`artichoke`)](#migration-from-sqlite-artichoke)
 6. [CNSA 2.0 backup, restore, sync, and export](#cnsa-20-backup-restore-sync-and-export)
 7. [Persistent configuration (`config.ini`)](#persistent-configuration-configini)
-8. [The 8-tab terminal interface (`xksm-tui`)](#the-8-tab-terminal-interface-xksm-tui)
+8. [The 9-tab terminal interface (`xksm-tui`)](#the-9-tab-terminal-interface-xksm-tui)
 9. [Recall accuracy](#recall-accuracy)
 10. [Benchmarks](#benchmarks)
 11. [Privacy and data](#privacy-and-data)
@@ -91,15 +122,16 @@ tools/install.sh --uninstall
 
 | Area | What it does |
 |---|---|
-| Artichoke storage | Zero-SQLite MVCC directory database (`agents.art/`): `super.0`/`super.1` 4 KiB SHA3-512 ping-pong superblocks, `meta_hot.idx` (64 B cache-line records), `meta_ext.idx` (16 B source ranges), `hashes.idx` (96 B `SHA-256 \|\| SHA3-512`), `vectors.f16` (64 B aligned F16 slabs), `text.slab` (physical zero-overwrite delete), `vocab.f16` (mmap F16 vocab hash table), `lex.inv` (native Okapi BM25), `sources.{idx,slab}`, `source_meta.slab`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock` (`flock` writer lock; lock-free MVCC readers). |
-| 4-Tier F16 VEX SIMD | Runtime CPUID dispatch selects `avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar` for L3-resident F16 vector scans (`art_dot4_f16_f32`), plus SHA-NI SHA-256 and AVX2 8-block ChaCha20-Poly1305. Query active tier via `xksm doctor`, `xksm-tui --version`, or `xksm_simd_name()`. |
+| Artichoke storage | Zero-SQLite MVCC directory database (`agents.art/`): `super.0`/`super.1` 4 KiB SHA3-512 ping-pong superblocks, `meta_hot.idx` (64 B cache-line records), `meta_ext.idx` (16 B source ranges), `hashes.idx` (96 B `SHA-256 \|\| SHA3-512`), `vectors.f16` (canonical 64 B aligned F16), `vectors.q4` + `vectors.q4n` (64+4 B orthogonal-rotated Q4), `vectors.bin` (16 B 1-bit codes), `vocab.f16` (unigrams + 32,768 word bigrams), `ngrams.f16` (32,768 F16 char `3..5`-gram buckets, RAM or Disk), `text.slab` (physical zero-overwrite delete), `lex.inv` (native Okapi BM25), `lineage.idx` (Phase 7 temporal validity), `telemetry.bin` (cross-process atomic telemetry + 64-event hook injection ring), `sources.{idx,slab}`, `source_meta.slab`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`. |
+| Memory hierarchy | Strict **`8 MiB` L3 hot vector buffer** (`l3_buffer_mb = 8`, `123,361` hot Q4+Q4n slots with `_MM_HINT_T0`; cold overflow streamed with `_MM_HINT_NTA` to prevent L3 eviction), **`256 MiB` host RAM buffer** (`cache_mb = 256` for CLOCK record cache + optional pinned F16 n-grams), and **unlimited on-disk storage** (`XKSM_MAX_SOURCE = 0`, `XKSM_MAX_TEXT = 0`). |
+| Adaptive SIMD & Q4 KV | Runtime CPUID (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`). Uses **F16 direct** where F16 outperforms Q4 (`< 8,192` slots, non-AVX2, `dim != 128`, `limit > 512`, `XKSM_FORCE_F16`); **RWHT Q4 (`vpmaddubsw`) -> exact F16 rescore** on `8k..500k` slots (`0.315 ms` 8T on `133.8k` slots, `1.90x` speedup, `Recall@10 = 1.0000`, max diff `1.19e-07`); **3-stage Binary (`popcntll`) -> Q4 -> exact F16** above `500k` slots. |
+| Real F16 N-Grams | Word bigrams (`w1\x1fw2`, up to `32,768`) trained natively in PPMI + rSVD inside `vocab.f16`, plus FastText-style character `3..5`-grams (`ngrams.f16`, 6-epoch SGD against real rSVD word vectors). Always **IEEE-754 F16** (never Q4), configurable `ngram_residency = ram \| disk`, actively enhancing both in-vocab content words (`0.85` vocab + `0.15` F16 subword) and OOV compounds. |
 | Native Okapi BM25 | On-disk `lex.inv` inverted index (`unicode61`+`_` tokenizer, lexicographically sorted dictionary, delta-varint `(slot, tf)` postings, binary-searched `term*` prefix expansion, O(1) live delta tail, `MATCH_ANY`/`MATCH_ALL`/`MATCH_RAW` with `AND`/`OR`/`NOT`/phrases/parens, 16-token `[bracket]` snippets). `5.7x` faster than SQLite FTS5 (`1.022 ms` vs `5.842 ms`). |
-| Per-turn recall & explain | Dynamic bounded per-turn recall with corpus-scaled cosine + BM25 gate, per-session cap (`max_per_session`), MMR cosine dedup (`mmr_max_cos`), recency weighting (`recency_days`), time-range filtering (`--since`/`--before`), opt-in cross-harness recall (`off\|project\|all`), and `xksm explain` candidate trace. |
-| Embedding | Count-based PPMI over word co-occurrence, randomized SVD on host CPU, SIF memory vectors minus PC1 stored directly into `vocab.f16` and `vectors.f16`. Auto-rebuilds at configured growth threshold; new turns fold in immediately (`xksm_semantic_update`). Optional OpenCL GPU rSVD (`gpu = 1` or `2`). |
+| Lifecycle & Scheduler | Phase 7 temporal validity (`--as-of`, `supersede`, `lineage`, `state`, `consolidate`) and Phase 12 7-stage EWMA cost scheduler (`xksm sched --calibrate`, branchless code-ident port skip, `budget_us`, `Stop`-hook `lex.inv` auto-rebuild). |
 | Post-quantum backup & sync | Pure C17 `ML-KEM-1024` (FIPS 203) + `ChaCha20-Poly1305` (RFC 8439, AVX2) + `SHA3-512` (`XKSMENC3`) wrapping single-file `.art` snapshots (`ARTARC01` + `SHA3-512` trailer). Supports `xksm backup`, `xksm restore`, `xksm sync`, `xksm merge`, `xksm export --format jsonl\|md\|tree\|db --encrypt`, zero-password GitHub private `-keys` escrow, and `--schedule hourly\|daily\|weekly\|off`. |
-| Persistent config | `~/.config/xks-memory/config.ini` shared across CLI, hooks, MCP, and `xksm-tui` Tab `8 Config & Tuning` (environment variables override `config.ini`). |
+| Persistent config | `~/.config/xks-memory/config.ini` (20 parameters) shared across CLI, hooks, MCP, and `xksm-tui` Tab `8 Config` (environment variables override `config.ini`). |
 | Migration & parity | Standalone `artichoke` tool (the ONLY binary linking `libsqlite3`, opened strictly read-only): `port`, 4-stage `verify-parity`, `inspect`, and `bench`. |
-| 8-Tab Rust TUI | `xksm-tui`: zero external crates (std only, MSRV 1.75), zero SQLite linkage, zero-syscall `mmap` superblock generation polling, 8 full interactive tabs covering every operational workflow without touching a shell or LLM. |
+| 9-Tab Rust TUI | `xksm-tui`: zero external crates (std only, MSRV 1.75), zero SQLite linkage, real-time 200 ms polling of `super.0/1` + `telemetry.bin`, live Engine gauges/sparklines (L3/RAM/Disk/Q4/F16 N-Grams), and **Tab 9 `Hooks`** Live Hook Injection Monitor displaying verbatim injected payloads from every harness. |
 
 ## How it works
 
@@ -229,30 +261,33 @@ Details and full recovery walkthrough: [docs/INSTALL.md](docs/INSTALL.md).
 `xksm-tui` Tab `8 Config & Tuning`. Environment variables always override `config.ini` for
 per-command testing.
 
-Supported keys:
+Supported keys (20 parameters):
 `turn_recall_min`, `turn_recall_max`, `turn_recall_k`, `turn_recall_budget`,
 `turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`, `mmr_max_cos`, `recency_days`,
-`cross_harness` (`off|project|all`), `threads`, `embed_threads`, `cache_percent`,
+`cross_harness` (`off|project|all`), `recall_code` (`0|1`), `threads`, `embed_threads`,
+`cache_percent`, `cache_mb` (default `256` MiB host RAM buffer), `l3_buffer_mb` (default `8` MiB
+strict L3 hot buffer), `ngram_residency` (`ram|disk`, default `ram`, always F16),
 `auto_rebuild_threshold`, `github_repo`, `backup_schedule`.
 
-## The 8-tab terminal interface (`xksm-tui`)
+## The 9-tab terminal interface (`xksm-tui`)
 
 `xksm-tui [STORE]` (default: `$XKSM_STORE`, else `~/XKS-memories/.index/agents.art`;
 `xksm-tui --version` prints binary, library, and active F16 SIMD tier). Zero external Rust
-crates (std only, MSRV 1.75), zero SQLite linkage, zero-syscall `mmap` superblock generation
-monitoring, and background worker threads for slow operations. Every operational workflow lives
-inside the TUI so zero LLM setup is ever needed:
+crates (std only, MSRV 1.75), zero SQLite linkage, real-time 200 ms polling of `super.0`/`super.1`
+and `telemetry.bin`, and background worker threads for slow operations. Every operational workflow
+lives inside the TUI so zero LLM setup is ever needed:
 
 | Tab | Capabilities |
 |---|---|
-| `1 Sessions` | Harness filter, live turn preview, full detail with live `SHA-256` + `SHA3-512` checks, forget session, Markdown export |
-| `2 Recall & Explain` | Hybrid recall or native BM25 search, time bounds (`--since`/`--before`), cross-harness toggle, sort order, `E` Explain Gate trace (`vcos`, `bm25`, `rrf`, PASS/DROP reasons) |
-| `3 Memories` | Namespace browser with vector coverage, newest-first paging, `SHA-256` + `SHA3-512` verification, delete (zero-overwrite), import (text/MD/JSON/JSONL/CSV) |
-| `4 Semantic & Engine` | Active Artichoke F16 SIMD tier, L3 cache residency metrics, slab size breakdown, native `lex.inv` BM25 rebuild, `vocab.f16` semantic rebuild/update, semantic port management |
-| `5 Store & Migration` | Store metadata, permissions, SQLite (`.xksm`) -> Artichoke (`.art/`) migration wizard, full `SHA-256` + `SHA3-512` Verify, Mirror rebuild, `xksm doctor` diagnostics |
-| `6 Backup, CNSA 2.0 & Sync` | Local `.art` & GitHub CNSA 2.0 backups, `-keys` private escrow status, bi-directional sync, encrypted disk export wizard (`jsonl\|md\|tree\|db`), ML-KEM-1024 key manager, backup scheduler, restore & merge |
-| `7 Harnesses & Setup` | One-key install, wire, pause/resume, and uninstall for Claude Code, AGY, `omp`, and Cursor |
-| `8 Config & Tuning` | Live interactive editor for `~/.config/xks-memory/config.ini` covering all 16 persistent keys |
+| `1 Sess` | Harness filter, live turn preview, full detail with live `SHA-256` + `SHA3-512` checks, forget session, Markdown export |
+| `2 Recall` | Hybrid recall or native BM25 search, time bounds (`--since`/`--before`), cross-harness toggle, sort order, `E` Explain Gate trace (`vcos`, `bm25`, `rrf`, PASS/DROP reasons) |
+| `3 Mems` | Namespace browser with vector coverage, newest-first paging, `SHA-256` + `SHA3-512` verification, delete (zero-overwrite), import (text/MD/JSON/JSONL/CSV) |
+| `4 Engine` | Real-time updating visual dashboard: **`8 MiB` L3 hot buffer**, **`256 MiB` Host RAM buffer**, and **Unlimited Disk** gauges; **Q4/Bin/F16 KV Vector DB** counters + 32-sample scan latency sparkline; **F16 N-Gram usage** (subwords, bigrams, OOV rescues, live `N` RAM/Disk residency toggle); `Q` Q4+Bin rebuild, `B` semantic rebuild, `L` `lex.inv` rebuild, `T` live bench |
+| `5 Store` | Store metadata, permissions, SQLite (`.xksm`) -> Artichoke (`.art/`) migration wizard, full `SHA-256` + `SHA3-512` Verify, Mirror rebuild, `xksm doctor` diagnostics |
+| `6 Backup` | Local `.art` & GitHub CNSA 2.0 backups (`ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512`), `-keys` private escrow status, bi-directional sync, encrypted disk export wizard (`jsonl\|md\|tree\|db`), ML-KEM-1024 key manager, backup scheduler, restore & merge |
+| `7 Agents` | One-key install, wire, test, pause/resume, and uninstall for Claude Code, AGY, `omp`, Codex CLI, and Cursor |
+| `8 Config` | Live interactive editor for `~/.config/xks-memory/config.ini` covering all 20 persistent keys (including `cache_mb`, `l3_buffer_mb`, and `ngram_residency`) |
+| `9 Hooks` | Real-time **Live Hook Injection Monitor** (`telemetry.bin` 64-event cross-process ring): live feed of every hook injection across `agy`, `claude-code`, `omp`, `codex`, and `cursor`, latency sparkline, harness filter (`h`), and scrollable verbatim injected context payload inspector |
 
 ## Recall accuracy
 
@@ -285,16 +320,18 @@ SQLite FTS5: `94.0%`.
 
 AMD Ryzen 7 5800X (8 cores, 32 MiB L3 cache), 32 GB RAM, NVMe.
 
-### v0.6.0 Artichoke ground truth (`96,910` real memories / `96,893` active 128-dim vectors)
+### v0.6.0 Artichoke ground truth (`133,801`..`169,111` real memories, `D = 128`, Ryzen 7 5800X)
 
-| Metric | Artichoke (`v0.6.0`) | Legacy SQLite | Delta / Parity |
-|---|---|---|---|
-| On-disk store size | `330.23 MiB` | `426.41 MiB` | `-22.6%` |
-| Active F16 scan working set | `24.22 MiB` (`vectors.f16`) + `6.05 MiB` (`meta_hot.idx`) = `30.27 MiB` | Separate `.vidx` + SQLite pages | Fits inside 32 MiB L3 cache |
-| F16 VEX vector scan (4 threads) | `0.442 ms/query` (`56.06 GFLOP/s`) | -- | `max \|dcos\| = 0.000189`, `Recall@10 = 0.9960` (100 queries) |
-| F16 VEX vector scan (1 thread) | `1.500 ms/query` (`16.53 GFLOP/s`) | -- | 4-row `art_dot4_f16_f32` + software prefetch |
-| Native Okapi BM25 (`lex.inv`) | `1.022 ms/query` | `5.842 ms/query` (FTS5) | `5.7x` faster, `94.0%` top-10 overlap |
-| Lossless SQLite -> Artichoke port | `7.12s` total (`lex.inv` in `0.60s`) | -- | `0` mismatches (`96,910` memories, `53,773` sources, `55,112` KV, `154` sessions) |
+| Metric | Measured Result | Notes / Parity |
+|---|---|---|
+| Live `8T` Vector Scan (`133,801` slots, Q4 -> exact F16) | **`0.315 ms/query`** (`p95 0.426 ms`) | **`1.90x` faster** than exact F16 (`0.599 ms`), **`Recall@10 = 1.0000` (`200/200`)**, max diff `1.19e-07` |
+| Live `1T` Vector Scan (`133,801` slots, Q4 -> exact F16) | **`0.904 ms/query`** (`p95 0.991 ms`) | **`1.75x` faster** than exact F16 (`1.580 ms`), **`Recall@10 = 1.0000` (`200/200`)**, max diff `1.19e-07` |
+| Tiered Memory Budgets | **`8 MiB` L3 hot** / **`256 MiB` Host RAM** / **Unlimited Disk** | Cold Q4 overflow beyond `8 MiB` streams NTA (`_MM_HINT_NTA`); `ngrams.f16` (`8.00 MiB`) stays IEEE-754 F16 in RAM or Disk |
+| Full `xksm semantic` Rebuild (`169,111` memories, `26.6 M` tokens) | **`10.489 s`** total (`3.636 s` CPU rSVD) | `229,204` vocab (`196,436` unigrams + `32,768` word bigrams) + `32,768`-bucket F16 `ngrams.f16` + `F16`/`Q4`/`Bin` slabs |
+| Native Okapi BM25 (`lex.inv`, `171,402` slots, `0` tail) | **`1.022 ms/query`** (`5.7x` faster than FTS5) | `42.51 MiB` on disk, `94.0%` top-10 overlap vs SQLite FTS5 |
+| Live Agent Hook Recall (`xksm setup --test all`) | **`6.2 ms` (`agy`)**, **`6.5 ms` (`claude-code`/`codex`/`cursor`)** | Includes transcript delta check, F16 n-gram + Q4 hybrid recall, and `telemetry.bin` ring recording |
+| ChaCha20-Poly1305 AEAD (`XKSMENC3`, AVX2 8-block) | **`1.37 GB/s`** (1T, 100% OpenSSL parity) | Pure RFC 8439 AEAD; paired with FIPS 203 `ML-KEM-1024` + FIPS 202 `SHA3-512` |
+| Lossless SQLite -> Artichoke port (`96,910` memories) | `7.12 s` total (`lex.inv` in `0.60 s`) | `0` mismatches across all 4 parity stages (`-22.6%` disk vs SQLite) |
 
 ### Additional measured engine baselines ([reports/](reports/))
 

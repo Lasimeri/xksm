@@ -1,0 +1,14 @@
+[Unit]
+Description=XKS-Memory Login DB Build, Plain-Text MD Sync and RAM/L3 Warmup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/xksm login-build --warm-ram
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=4
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
