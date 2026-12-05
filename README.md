@@ -37,10 +37,9 @@ vector search, native Okapi BM25, and multi-order / Infini-gram n-gram matching.
 ║                     │ (main thread: uncached semantic + BM25)       │ (pthread: parallel)  ║
 ║                     ▼                                               ▼                      ║
 ║  ┌─ Hybrid Recall (src/retrieval/hybrid.c) ┐     ┌─ Disk N-Gram Worker (ngram_recall.c) ┐  ║
-║  │ Adaptive SIMD scan (AVX2/SSE3/scalar):  │     │ Bi/Tri/Quad F16 + Infini-gram suffix │  ║
-║  │   <8k: exact F16                        │     │ array (infini.idx + live tail tier)  │  ║
-║  │   8k..500k: Rotated Q4 -> F16 rescore   │     │ Runs concurrently on disk stores     │  ║
-║  │   >500k: 1-bit Binary -> Q4 -> F16      │     │ (XKSM_PARALLEL_NGRAM=0 to disable)   │  ║
+║  │ Q4-first SIMD scan (AVX2/SSE3/scalar):  │     │ Strictly F16 N-gram repair on NVMe:  │  ║
+║  │   All memories: Rotated Q4 -> F16 rescor│     │   vocab.f16 + ngrams.f16 + mgrams.f16│  ║
+║  │   >500k: 1-bit Binary -> Q4 -> F16      │     │   + infini.idx + live tail tier      │  ║
 ║  │ + Okapi BM25 (artichoke_lex.c) + RRF    │     │ Generation-guarded, serial fallback  │  ║
 ║  └──────────────────┬──────────────────────┘     └──────────────────┬───────────────────┘  ║
 ║                     └───────────────────────┬───────────────────────┘                      ║
@@ -97,7 +96,7 @@ Every runtime binary (`xksm`, `xksm-tui`, `libxksm.a`) is pure C17 + zero-depend
 | **Tier-0 L3-Hot** | `8 MiB` (`1..32 MiB`) | `l3_buffer_mb` / `XKSM_L3_MB` | Software-budgeted hot Q4 vector prefetch window (`art_set_l3_budget`) and Tier-0 hot token/record cache (`xksm__cache_set_l3_limit`). |
 | **Tier-1 Host RAM** | `256 MiB` (`0` = uncapped) | `cache_mb` / `XKSM_CACHE_MB` | Explicitly accounted per-handle record cache (`cache.c`). |
 | **On-Disk Artichoke DB** | Unlimited (NVMe / SSD) | `~/XKS-memories/.index/agents.art/` | Authoritative binary slabs (`vectors.*`, `text.slab`, `lex.inv`, `vocab.f16`, `ngrams.f16`, `mgrams.f16`, `infini.idx`), mapped via `mmap` and served through the OS page cache. |
-| **F16 N-Gram Residency** | `disk` (default) or `ram` | `ngram_residency` | Controls whether `ngrams.f16` / `mgrams.f16` stay disk-mapped (enabling concurrent `turn_ngram_worker` recall) or are copied into RAM. Always IEEE-754 F16 (never Q4). |
+| **F16 N-Gram Residency** | `disk` (default) or `ram` | `ngram_residency` | Controls whether `ngrams.f16` / `mgrams.f16` stay NVMe disk-mapped (enabling concurrent `turn_ngram_worker` recall and uncapped dynamic growth) or are copied into RAM. **Q4 Database with F16 N-Gram Repair:** all memory vectors scan at Q4 (`vectors.q4`, or Binary -> Q4 above `500k`) so all n-grams (uni, bi, tri, quad, char `3..5`-gram, and Infini-gram) stay strictly **IEEE-754 F16** (never Q4) to repair Q4 quantization accuracy loss during recall. |
 
 ### Login Build User Service
 `tools/install.sh` installs and enables `~/.config/systemd/user/xksm-login-build.service`
