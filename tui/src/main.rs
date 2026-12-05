@@ -109,6 +109,7 @@ fn build_trigger_label(tr: u32) -> &'static str {
     match tr {
         1 => "login-service",
         2 => "md-sync",
+        4 => "realtime",
         _ => "manual",
     }
 }
@@ -1414,7 +1415,7 @@ impl App {
         let lbl = if force_rebuild {
             "rebuilding DB from plain-text .md + warming RAM"
         } else {
-            "running login-build sync + RAM/L3 warmup"
+            "expanding DB dynamically (realtime incremental sync + warm)"
         };
         self.spawn_bg(lbl, move || BgResult::CliOverlay {
             title: "xksm login-build".into(),
@@ -4572,7 +4573,7 @@ fn engine_key(a: &mut App, k: Key) {
         }
         Key::Char('L') | Key::Char('l') => a.trigger_lex_rebuild(),
         Key::Char('M') | Key::Char('m') => a.trigger_sync_md(),
-        Key::Char('R') => a.trigger_login_build(true),
+        Key::Char('R') | Key::Char('r') => a.trigger_login_build(false),
         Key::Char('P') | Key::Char('p') => {
             let p = a.st.port();
             a.start_input(Input::Port, p);

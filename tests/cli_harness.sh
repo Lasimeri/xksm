@@ -557,5 +557,11 @@ check "hook hash ledger jsonl created" 1 "$( [ -s "$LEDGER_F" ] && echo 1 || ech
 check "hook hash ledger has valid chain_sha256 and prefix_ok" 1 "$(grep -c '"chain_sha256":"[0-9a-f]\{64\}","prefix_ok":true' "$LEDGER_F" | awk '{print ($1>=1)?1:0}')"
 check "hook hash ledger leaks zero plaintext" 0 "$(grep -c 'FULLTAILMARK' "$LEDGER_F" || true)"
 
+# Real-time incremental dynamic expansion (--realtime): builds/expands in place without wiping DB
+"$X" login-build --realtime --no-warm > /dev/null
+check "login-build --realtime exits 0" 0 $?
+check "login-build --realtime writes infini.idx in place" 1 "$( [ -s "$XKSM_STORE/infini.idx" ] && echo 1 || echo 0 )"
+check "login-build --realtime writes lex.inv in place" 1 "$( [ -s "$XKSM_STORE/lex.inv" ] && echo 1 || echo 0 )"
+
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

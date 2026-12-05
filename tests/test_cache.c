@@ -1,6 +1,7 @@
 /* test_cache.c: Tier-1 record cache = 25 % of records, CLOCK behaviour, delete
- * propagation, copy independence, capacity tracking, randomized oracle check.
- * argv[1] = scratch database path. */
+ * propagation, copy independence, capacity tracking, randomized oracle check,
+ * and 4 GiB expanded RAM cache unlock. argv[1] = scratch database path. */
+#define _POSIX_C_SOURCE 200809L
 #include "test.h"
 #include "internal.h"
 
@@ -58,6 +59,7 @@ int main(int argc, char **argv)
 {
     if (argc != 2)
         return 2;
+    setenv("XKSM_CONFIG", "/dev/null", 1);
     const char *path = argv[1];
     remove_db(path);
     xksm *x = NULL;
@@ -254,6 +256,13 @@ int main(int argc, char **argv)
         /* Restore default limits */
         xksm__cache_set_context(x, NULL, 0u, 0u);
         xksm__cache_set_l3_limit(x, XKSM_L3_BYTES_DEFAULT);
+        xksm_cache_set_byte_limit(x, XKSM_CACHE_BYTES_DEFAULT);
+
+        /* Expanded 4 GiB RAM cache unlocks 100% record capacity (bounded by byte_limit) */
+        xksm_cache_set_byte_limit(x, 4096ull << 20);
+        xksm_cache_info exp_ci = stats(x);
+        CHECK(exp_ci.byte_limit == (4096ull << 20));
+        CHECK((int64_t)exp_ci.capacity == exp_ci.records);
         xksm_cache_set_byte_limit(x, XKSM_CACHE_BYTES_DEFAULT);
     }
 

@@ -269,13 +269,14 @@ xksm_status xksm_warm_ram(xksm *x, size_t *loaded_records, size_t *loaded_bytes)
         return XKSM_EINVAL;
     /* Re-assert L3 8 MiB hot Q4 tail WILLNEED + cold NTA hint */
     art_set_l3_budget(x->art, art_get_l3_budget(x->art));
-    /* Warm newest memories into Tier-1 256 MiB Host RAM cache up to cache budget */
+    /* Warm newest memories into Tier-1 Host RAM cache up to cache budget */
     xksm_cache_info ci;
     xksm_cache_stats(x, &ci);
     size_t target_bytes = ci.byte_limit ? (ci.byte_limit * 85u) / 100u : (128u << 20);
-    size_t cap = ci.capacity ? ci.capacity : 65536u;
-    if (cap > 65536u)
-        cap = 65536u;
+    size_t max_cap = (ci.byte_limit >= (1024ull << 20)) ? 1048576u : 65536u;
+    size_t cap = ci.capacity ? ci.capacity : max_cap;
+    if (cap > max_cap)
+        cap = max_cap;
     xksm_id *ids = NULL;
     size_t n = 0;
     xksm_status rc = xksm_memory_ids(x, NULL, 0, cap, &ids, &n);

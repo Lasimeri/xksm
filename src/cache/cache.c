@@ -98,7 +98,9 @@ static uint32_t target_cap(const struct xksm_cache *c)
 {
     if (c->records <= 0)
         return 0;
-    int64_t t = (c->records * c->pct + 99) / 100; /* ceil(records * pct / 100) */
+    /* When an expanded RAM cache (>= 1 GiB, e.g. 4 GiB) is configured, let the record capacity
+     * scale up to 100% of active records (bounded by byte_limit) so the full RAM budget is usable. */
+    int64_t t = (c->limit >= (1024ull << 20)) ? c->records : ((c->records * c->pct + 99) / 100);
     return t > (int64_t)(UINT32_MAX / 8u) ? (UINT32_MAX / 8u) : (uint32_t)t;
 }
 
@@ -478,6 +480,8 @@ void xksm_cache_set_byte_limit(xksm *x, size_t bytes)
     if (!c)
         return;
     c->limit = bytes;
+    if (c->counted)
+        resize(c);
     while (c->limit && c->size && c->bytes > c->limit)
         evict_one(c);
 }

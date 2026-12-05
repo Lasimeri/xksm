@@ -282,6 +282,7 @@ uint32_t art_infini_tok_id(const char *tok, size_t len);
 xksm_status art_infini_build(art_db *db);
 void art_infini_tail_free(art_db *db);
 int art_infini_has(art_db *db, uint64_t *n_tokens_out, uint64_t *n_docs_out);
+uint64_t art_infini_indexed_slots(art_db *db);
 int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
                      uint32_t max_order, art_infini_hit *out);
 

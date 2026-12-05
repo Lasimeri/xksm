@@ -851,55 +851,145 @@ static void ingest_transcript(const hctx *h, const char *path, const char *sessi
     xksm_kv_put(h->x, key, v, strlen(v));
 }
 
-/* Keep the word-vector table current: skip xksm_memory_count when allow_build == 0,
- * and use flock() on <store>.build.lock to serialize rebuilds safely across processes. */
+/* Double-fork a detached background `xksm login-build --realtime --no-warm` worker so active
+ * hooks and writes dynamically expand stale indexes in real time with zero hook latency. */
+static void spawn_bg_realtime_expand(void)
+{
+    const char *nobg = getenv("XKSM_NO_BG_BUILD");
+    if (nobg && !strcmp(nobg, "1"))
+        return;
+    char exe[4096];
+    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1u);
+    if (el <= 0)
+        snprintf(exe, sizeof exe, "xksm");
+    else
+        exe[el] = '\0';
+    pid_t p = fork();
+    if (p < 0)
+        return;
+    if (p > 0) {
+        (void)waitpid(p, NULL, 0);
+        return;
+    }
+    (void)setsid();
+    pid_t g = fork();
+    if (g != 0)
+        _exit(0);
+    int dn = open("/dev/null", O_RDWR);
+    if (dn >= 0) {
+        (void)dup2(dn, STDIN_FILENO);
+        (void)dup2(dn, STDOUT_FILENO);
+        (void)dup2(dn, STDERR_FILENO);
+        if (dn > 2)
+            close(dn);
+    }
+    execl(exe, exe, "login-build", "--realtime", "--try-lock", "--no-warm", (char *)NULL);
+    _exit(127);
+}
+
+/* Real-time dynamic database expansion & maintenance:
+ *   1. Always folds newly stored memories into vectors.f16 + vectors.q4 + vectors.bin live.
+ *   2. Checks O(1) header/superblock counters for stale semantic, BM25 lex.inv, unbounded v2
+ *      SA-IS infini.idx, or Q4/binary slabs (no manual rebuild or reboot rebuild needed).
+ *   3. When allow_build != 0 (Stop / assistant turn), expands stale slabs directly under
+ *      build.lock with live telemetry.bin progress (trigger=4 realtime); on active turns
+ *      (allow_build == 0), double-forks a non-blocking detached `xksm login-build --realtime`
+ *      worker serialized by build.lock so active hook latency stays untouched. */
 static void maintain(xksm *x, int allow_build)
 {
-    if (allow_build) {
-        xksm_config bcfg;
-        xksm_config_load(&bcfg);
-        size_t thresh = (size_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 200);
-        int64_t live = xksm_memory_count(x, NULL);
-        size_t built = xksm_semantic_built_memories(x), total = live > 0 ? (size_t)live : 0;
-        int need = (built == 0 && total >= (thresh < 200 ? thresh : 200)) ||
-                   (built && total >= built + thresh);
-        xksm_engine_info ei = {0};
-        (void)xksm_engine_stats(x, &ei);
-        int need_lex = ei.lex_tail_slots >= (uint64_t)thresh;
-        if (need || need_lex) {
-            int lfd = -1;
-            const char *dbf = art_path(x->art);
-            if (dbf && *dbf) {
-                char lpath[4200];
-                int ln = snprintf(lpath, sizeof lpath, "%s/build.lock", dbf);
-                if (ln > 0 && (size_t)ln < sizeof lpath) {
-                    lfd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-                    if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0) {
-                        close(lfd);
-                        lfd = -1;
-                        need = 0; /* another process holds the rebuild lock */
-                        need_lex = 0;
-                    }
-                }
-            }
-            if (need) {
-                xksm_semantic_report r;
-                if (xksm_semantic_build(x, NULL, &r) != XKSM_OK)
-                    fprintf(stderr, "xksm: word-vector build: %s\n", xksm_errmsg(x));
-            }
-            if (need_lex) {
-                if (xksm_lex_rebuild(x) != XKSM_OK)
-                    fprintf(stderr, "xksm: lex rebuild: %s\n", xksm_errmsg(x));
-            }
-            if (lfd >= 0) {
-                flock(lfd, LOCK_UN);
-                close(lfd);
-            }
-        }
-    }
     xksm_status s = xksm_semantic_update(x, NULL);
     if (s != XKSM_OK && s != XKSM_ENOTFOUND)
         fprintf(stderr, "xksm: embed: %s\n", xksm_errmsg(x));
+
+    xksm_config bcfg;
+    xksm_config_load(&bcfg);
+    size_t thresh = (size_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 200);
+    int64_t live = xksm_memory_count(x, NULL);
+    size_t total = live > 0 ? (size_t)live : 0;
+    if (total == 0)
+        return;
+
+    size_t built = xksm_semantic_built_memories(x);
+    int need_sem = (built == 0 && total >= (thresh < 200 ? thresh : 200)) ||
+                   (built > 0 && total >= built + thresh);
+    xksm_engine_info ei = {0};
+    (void)xksm_engine_stats(x, &ei);
+    int need_lex = ei.lex_tail_slots >= (uint64_t)thresh ||
+                   (total >= 64u && ei.lex_indexed_slots == 0);
+    uint64_t inf_toks = 0, inf_docs = 0;
+    int has_inf = art_infini_has(x->art, &inf_toks, &inf_docs);
+    uint64_t inf_slots = has_inf ? art_infini_indexed_slots(x->art) : 0ull;
+    uint64_t inf_tail = (ei.memories_slots > inf_slots) ? (ei.memories_slots - inf_slots) : 0ull;
+    int need_infini = (total >= 64u && !has_inf) || (has_inf && inf_tail >= (uint64_t)thresh);
+    xksm_telemetry tm = {0};
+    (void)xksm_telemetry_get(x, &tm);
+    int need_quant = ei.vec_count >= 64u && !tm.quant_ready;
+
+    if (!need_sem && !need_lex && !need_infini && !need_quant)
+        return;
+
+    int lfd = -1;
+    const char *dbf = art_path(x->art);
+    if (dbf && *dbf) {
+        char lpath[4200];
+        int ln = snprintf(lpath, sizeof lpath, "%s/build.lock", dbf);
+        if (ln > 0 && (size_t)ln < sizeof lpath) {
+            lfd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+                close(lfd);
+                return; /* another realtime/login builder is already expanding the store */
+            }
+        }
+    }
+
+    if (!allow_build) {
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
+        spawn_bg_realtime_expand();
+        return;
+    }
+
+    double t0 = xksm__now_s();
+    int64_t started_us = xksm__now_us();
+    if (need_sem) {
+        xksm_telemetry_update_build(x, 1u, 3u, 4u, (uint64_t)built, (uint64_t)total, started_us,
+                                    0ull, 0ull, 0ull);
+        xksm_semantic_report r;
+        if (xksm_semantic_build(x, NULL, &r) != XKSM_OK)
+            fprintf(stderr, "xksm: word-vector build: %s\n", xksm_errmsg(x));
+        else
+            need_infini = 0; /* xksm_semantic_build already rebuilds v2 SA-IS infini.idx */
+    }
+    if (need_infini) {
+        xksm_telemetry_update_build(x, 1u, 3u, 4u, inf_docs, (uint64_t)total, started_us, 0ull,
+                                    0ull, 0ull);
+        if (art_infini_build(x->art) != XKSM_OK)
+            fprintf(stderr, "xksm: infini build: %s\n", xksm_errmsg(x));
+    }
+    if (need_quant) {
+        xksm_telemetry_update_build(x, 1u, 4u, 4u, 0ull, (uint64_t)total, started_us, 0ull, 0ull,
+                                    0ull);
+        (void)xksm_vector_rebuild_quant(x);
+    }
+    if (need_lex) {
+        xksm_telemetry_update_build(x, 1u, 5u, 4u, ei.lex_indexed_slots, ei.memories_slots,
+                                    started_us, 0ull, 0ull, 0ull);
+        if (xksm_lex_rebuild(x) != XKSM_OK)
+            fprintf(stderr, "xksm: lex rebuild: %s\n", xksm_errmsg(x));
+    }
+    double el = xksm__now_s() - t0;
+    uint64_t ms = (uint64_t)(el * 1000.0);
+    if (ms == 0)
+        ms = 1ull;
+    uint64_t ops_s = el > 1e-6 ? (uint64_t)((double)total / el) : 0ull;
+    xksm_telemetry_update_build(x, 2u, 6u, 4u, (uint64_t)total, (uint64_t)total, started_us, ms,
+                                ops_s, 0ull);
+    if (lfd >= 0) {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
 }
 
 /* ---- recall formatting ------------------------------------------------------------------ */
@@ -4540,8 +4630,10 @@ static int remove_dir_tree(const char *path)
 int xksm_cli_login_build(int argc, char **argv)
 {
     int force_rebuild = has_flag(argc, argv, "--force-rebuild");
-    int warm_ram = has_flag(argc, argv, "--warm-ram") || !has_flag(argc, argv, "--no-warm");
-    uint32_t trigger = has_flag(argc, argv, "--manual") ? 0u : 1u;
+    int realtime = has_flag(argc, argv, "--realtime");
+    int try_lock = has_flag(argc, argv, "--try-lock");
+    int warm_ram = has_flag(argc, argv, "--warm-ram") || (!realtime && !has_flag(argc, argv, "--no-warm"));
+    uint32_t trigger = realtime ? 4u : (has_flag(argc, argv, "--manual") ? 0u : 1u);
     char root[3072], spath[4096];
     if (!root_path(root, sizeof root) || !store_path(spath, sizeof spath)) {
         fprintf(stderr, "xksm: login-build: no memory root/store path\n");
@@ -4550,13 +4642,39 @@ int xksm_cli_login_build(int argc, char **argv)
     double t0 = xksm__now_s();
     int64_t started_us = xksm__now_us();
 
-    /* Detect missing/corrupt store after crash -> auto-trigger full rebuild from plain-text .md */
+    /* Serialize realtime dynamic expansion and login-build across processes via build.lock */
+    int lfd = -1;
+    {
+        char lpath[4200];
+        struct stat st;
+        if (stat(spath, &st) == 0 && S_ISDIR(st.st_mode) &&
+            snprintf(lpath, sizeof lpath, "%s/build.lock", spath) < (int)sizeof lpath) {
+            lfd = open(lpath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+            if (lfd >= 0) {
+                int fl = try_lock ? (LOCK_EX | LOCK_NB) : LOCK_EX;
+                if (flock(lfd, fl) != 0) {
+                    close(lfd);
+                    return 0; /* another builder already holds build.lock */
+                }
+            }
+        }
+    }
+
+    /* Detect missing/corrupt store after crash -> auto-trigger full rebuild from plain-text .md.
+     * In --realtime mode, skip expensive full-store verify on every turn and expand in place. */
     int need_fresh = force_rebuild;
     if (!need_fresh) {
         struct stat st;
         if (stat(spath, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            if (realtime) {
+                if (lfd >= 0) {
+                    flock(lfd, LOCK_UN);
+                    close(lfd);
+                }
+                return 0; /* store vanished before detached realtime worker started */
+            }
             need_fresh = 1;
-        } else {
+        } else if (!realtime) {
             xksm *chk = NULL;
             if (xksm_open(spath, &chk) != XKSM_OK) {
                 need_fresh = 1;
@@ -4583,35 +4701,65 @@ int xksm_cli_login_build(int argc, char **argv)
     if (xksm_open(build_path, &x) != XKSM_OK) {
         fprintf(stderr, "xksm: login-build open %s: %s\n", build_path, xksm_errmsg(x));
         xksm_close(x);
+        if (lfd >= 0) {
+            flock(lfd, LOCK_UN);
+            close(lfd);
+        }
         return 1;
     }
     xksm_telemetry_update_build(x, 1u, 1u, trigger, 0ull, 0ull, started_us, 0ull, 0ull, 0ull);
 
-    /* Phase 1 & 2: Scan plain-text .md files & reconcile DB bidirectionally */
+    /* Phase 1 & 2: Scan plain-text .md files on login/manual sync (skipped in --realtime mode
+     * since turns are already mirrored live; keeps realtime expansion strictly incremental). */
     xksm_md_sync_report srep = {0};
-    xksm_status rc = xksm_md_sync(x, root, trigger, &srep);
-    if (rc != XKSM_OK) {
-        xksm_telemetry_update_build(x, 3u, 2u, trigger, 0ull, (uint64_t)srep.md_files, started_us,
-                                    (uint64_t)((xksm__now_s() - t0) * 1000.0), 0ull, 0ull);
-        fprintf(stderr, "xksm: login-build md_sync: %s\n", xksm_errmsg(x));
-        xksm_close(x);
-        if (need_fresh)
-            remove_dir_tree(build_path);
-        return 1;
+    if (!realtime || need_fresh) {
+        xksm_status rc = xksm_md_sync(x, root, trigger, &srep);
+        if (rc != XKSM_OK) {
+            xksm_telemetry_update_build(x, 3u, 2u, trigger, 0ull, (uint64_t)srep.md_files,
+                                        started_us, (uint64_t)((xksm__now_s() - t0) * 1000.0),
+                                        0ull, 0ull);
+            fprintf(stderr, "xksm: login-build md_sync: %s\n", xksm_errmsg(x));
+            xksm_close(x);
+            if (need_fresh)
+                remove_dir_tree(build_path);
+            if (lfd >= 0) {
+                flock(lfd, LOCK_UN);
+                close(lfd);
+            }
+            return 1;
+        }
     }
 
-    /* Phase 3: Semantic model (vocab.f16 + word bigrams + F16 ngrams.f16 + vectors.f16) */
+    /* Phase 3: Dynamic semantic + F16 n-gram + unbounded v2 SA-IS infini.idx expansion */
+    xksm_config bcfg;
+    xksm_config_load(&bcfg);
+    uint64_t thresh = (uint64_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 500);
     int64_t active = xksm_memory_count(x, NULL);
     size_t built = xksm_semantic_built_memories(x);
     xksm_telemetry_update_build(x, 1u, 3u, trigger, (uint64_t)built,
                                 (uint64_t)(active > 0 ? active : 0), started_us, 0ull, 0ull, 0ull);
+    int sem_rebuilt = 0;
     if (active > 0) {
-        if (built == 0 || need_fresh || (uint64_t)active >= (uint64_t)built + 500ull) {
+        if (built == 0 || need_fresh || (uint64_t)active >= (uint64_t)built + thresh) {
             xksm_semantic_report sem_rep;
             if (xksm_semantic_build(x, NULL, &sem_rep) != XKSM_OK)
                 fprintf(stderr, "xksm: login-build semantic: %s\n", xksm_errmsg(x));
+            else
+                sem_rebuilt = 1;
         } else {
             (void)xksm_semantic_update(x, NULL);
+        }
+        /* Upgrade/expand infini.idx (v2 SA-IS) independently if missing, v1, or stale */
+        if (!sem_rebuilt) {
+            uint64_t itoks = 0, idocs = 0;
+            int has_inf = art_infini_has(x->art, &itoks, &idocs);
+            uint64_t inf_slots = has_inf ? art_infini_indexed_slots(x->art) : 0ull;
+            uint64_t cur_slots = art_memory_slot_count(x->art);
+            uint64_t inf_tail = (cur_slots > inf_slots) ? (cur_slots - inf_slots) : 0ull;
+            if (!has_inf || inf_tail >= thresh) {
+                if (art_infini_build(x->art) != XKSM_OK)
+                    fprintf(stderr, "xksm: login-build infini: %s\n", xksm_errmsg(x));
+            }
         }
     }
 
@@ -4628,10 +4776,11 @@ int xksm_cli_login_build(int argc, char **argv)
     (void)xksm_engine_stats(x, &ei);
     xksm_telemetry_update_build(x, 1u, 5u, trigger, ei.lex_indexed_slots, ei.memories_slots,
                                 started_us, 0ull, 0ull, 0ull);
-    if (ei.lex_tail_slots > 0 || (active > 0 && ei.lex_indexed_slots == 0))
+    if (ei.lex_tail_slots >= thresh || (!realtime && ei.lex_tail_slots > 0) ||
+        (active > 0 && ei.lex_indexed_slots == 0))
         (void)xksm_lex_rebuild(x);
 
-    /* Phase 6: Warm 256 MiB Host RAM cache & 8 MiB L3 hot Q4 window */
+    /* Phase 6: Warm Host RAM cache & 8 MiB L3 hot Q4 window */
     size_t warmed = 0, wbytes = 0;
     xksm_telemetry_update_build(x, 1u, 6u, trigger, 0ull, (uint64_t)(active > 0 ? active : 0),
                                 started_us, 0ull, 0ull, 0ull);
@@ -4660,18 +4809,29 @@ int xksm_cli_login_build(int argc, char **argv)
             if (had_old)
                 (void)rename(old_path, spath);
             remove_dir_tree(build_path);
+            if (lfd >= 0) {
+                flock(lfd, LOCK_UN);
+                close(lfd);
+            }
             return 1;
         }
         if (had_old)
             remove_dir_tree(old_path);
     }
 
-    printf("login-build (%s): %zu .md files (%.2f MiB), ingested=%zu, written=%zu, active=%lld, "
-           "RAM warmed=%zu (%.2f MiB) in %.3fs (%llu items/s, %llu KiB/s)\n",
-           need_fresh ? "full-md-rebuild" : "sync+warm", srep.md_files,
-           (double)srep.md_bytes / (1024.0 * 1024.0), srep.ingested_from_md, srep.written_to_md,
-           (long long)active, warmed, (double)wbytes / (1024.0 * 1024.0), elapsed,
-           (unsigned long long)ops_s, (unsigned long long)kib_s);
+    if (lfd >= 0) {
+        flock(lfd, LOCK_UN);
+        close(lfd);
+    }
+
+    if (!realtime) {
+        printf("login-build (%s): %zu .md files (%.2f MiB), ingested=%zu, written=%zu, active=%lld, "
+               "RAM warmed=%zu (%.2f MiB) in %.3fs (%llu items/s, %llu KiB/s)\n",
+               need_fresh ? "full-md-rebuild" : "sync+warm", srep.md_files,
+               (double)srep.md_bytes / (1024.0 * 1024.0), srep.ingested_from_md, srep.written_to_md,
+               (long long)active, warmed, (double)wbytes / (1024.0 * 1024.0), elapsed,
+               (unsigned long long)ops_s, (unsigned long long)kib_s);
+    }
     return 0;
 }
 

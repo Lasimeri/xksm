@@ -761,6 +761,22 @@ int art_infini_has(art_db *db, uint64_t *n_tokens_out, uint64_t *n_docs_out)
     return ok;
 }
 
+uint64_t art_infini_indexed_slots(art_db *db)
+{
+    if (!db)
+        return 0ull;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    const art_infini_hdr *h = infini_hdr_locked(db);
+    uint64_t slots = h ? h->indexed_slots : 0ull;
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return slots;
+}
+
 /* ---- live tail tier: memories newer than infini.idx, indexed in RAM ------------------- */
 
 /* Newest slots indexed by the tail tier when infini.idx is missing or far behind; the

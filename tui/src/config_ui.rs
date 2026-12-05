@@ -268,7 +268,16 @@ pub fn step_field(cfg: &mut Config, idx: usize, dir: i32) {
         14 => cfg.auto_rebuild_threshold = (cfg.auto_rebuild_threshold + s * 50).clamp(50, 50000),
         15 => {}
         16 => cfg.backup_schedule = cycle_str(&cfg.backup_schedule, &BACKUP_SCHEDULE_VALS, s),
-        17 => cfg.cache_mb = (cfg.cache_mb + s * 32).clamp(0, 65536),
+        17 => {
+            let step = if cfg.cache_mb >= 4096 || (cfg.cache_mb == 4096 && s > 0) {
+                1024
+            } else if cfg.cache_mb >= 512 || (cfg.cache_mb == 512 && s > 0) {
+                256
+            } else {
+                32
+            };
+            cfg.cache_mb = (cfg.cache_mb + s * step).clamp(0, 65536);
+        }
         18 => cfg.l3_buffer_mb = (cfg.l3_buffer_mb + s).clamp(1, 32),
         19 => cfg.ngram_residency = cycle_str(&cfg.ngram_residency, &NGRAM_RESIDENCY_VALS, s),
         _ => {}
