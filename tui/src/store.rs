@@ -220,6 +220,16 @@ pub struct Telemetry {
     pub pteca_quad_hits: u64,
     pub pteca_infini_hits: u64,
     pub pteca_kv_delta_skips: u64,
+    pub infini_tail_docs: u64,
+    pub infini_tail_tokens: u64,
+    pub infini_tail_builds: u64,
+    pub infini_tail_build_us: u64,
+    pub infini_tail_hits: u64,
+    pub pteca_kv_prefix_preserved: u64,
+    pub pteca_kv_prefix_breaks: u64,
+    pub pteca_kv_ledger_reused: u64,
+    pub pteca_kv_ledger_new: u64,
+    pub pteca_kv_ledger_bytes: u64,
 }
 
 #[derive(Clone, Default)]
@@ -882,6 +892,16 @@ impl Store {
             pteca_quad_hits: raw.pteca_quad_hits,
             pteca_infini_hits: raw.pteca_infini_hits,
             pteca_kv_delta_skips: raw.pteca_kv_delta_skips,
+            infini_tail_docs: raw.infini_tail_docs,
+            infini_tail_tokens: raw.infini_tail_tokens,
+            infini_tail_builds: raw.infini_tail_builds,
+            infini_tail_build_us: raw.infini_tail_build_us,
+            infini_tail_hits: raw.infini_tail_hits,
+            pteca_kv_prefix_preserved: raw.pteca_kv_prefix_preserved,
+            pteca_kv_prefix_breaks: raw.pteca_kv_prefix_breaks,
+            pteca_kv_ledger_reused: raw.pteca_kv_ledger_reused,
+            pteca_kv_ledger_new: raw.pteca_kv_ledger_new,
+            pteca_kv_ledger_bytes: raw.pteca_kv_ledger_bytes,
         }
     }
 

@@ -1272,6 +1272,7 @@ xksm_status art_open(const char *dir_path, int read_only, art_db **out)
     if (!db)
         return XKSM_ENOMEM;
     pthread_rwlock_init(&db->rwlock, NULL);
+    pthread_mutex_init(&db->infini_tail_mu, NULL);
     db->read_only = read_only ? 1 : 0;
     db->lock_fd = -1;
     db->super_fd[0] = db->super_fd[1] = -1;
@@ -1493,6 +1494,8 @@ void art_close(art_db *db)
     close_mmap(&db->ngrams);
     close_mmap(&db->mgrams);
     close_mmap(&db->infini);
+    art_infini_tail_free(db);
+    pthread_mutex_destroy(&db->infini_tail_mu);
     close_mmap(&db->lex);
     close_mmap(&db->lineage);
     close_mmap(&db->telem);
@@ -4501,6 +4504,52 @@ void art_telem_record_kv_cache(art_db *db, uint64_t prefix_preserved, uint64_t d
                                   memory_order_relaxed);
 }
 
+/* Last tail-tier build (docs, tokens, microseconds) and the number of builds */
+void art_telem_record_infini_tail(art_db *db, uint64_t docs, uint64_t tokens, uint64_t build_us)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    atomic_store_explicit(&shm->hdr.infini_tail_docs, docs, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.infini_tail_tokens, tokens, memory_order_relaxed);
+    atomic_store_explicit(&shm->hdr.infini_tail_build_us, build_us, memory_order_relaxed);
+    atomic_fetch_add_explicit(&shm->hdr.infini_tail_builds, 1ull, memory_order_relaxed);
+}
+
+void art_telem_add_infini_tail_hits(art_db *db, uint64_t hits)
+{
+    if (!db || db->read_only || !hits)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    atomic_fetch_add_explicit(&shm->hdr.infini_tail_hits, hits, memory_order_relaxed);
+}
+
+void art_telem_record_kv_ledger(art_db *db, uint64_t prefix_ok, uint64_t prefix_breaks,
+                                uint64_t reused, uint64_t fresh, uint64_t bytes)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    if (prefix_ok)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_prefix_preserved, prefix_ok,
+                                  memory_order_relaxed);
+    if (prefix_breaks)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_prefix_breaks, prefix_breaks,
+                                  memory_order_relaxed);
+    if (reused)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_ledger_reused, reused, memory_order_relaxed);
+    if (fresh)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_ledger_new, fresh, memory_order_relaxed);
+    if (bytes)
+        atomic_fetch_add_explicit(&shm->hdr.pteca_kv_ledger_bytes, bytes, memory_order_relaxed);
+}
+
 void art_telem_update_md_sync(art_db *db, uint64_t md_files, uint64_t md_bytes,
                               uint64_t md_synced, uint64_t md_dirty, int64_t sync_us)
 {
@@ -4810,6 +4859,24 @@ void art_telem_snapshot(art_db *db, uint64_t ram_limit_bytes, uint64_t ram_cache
                 atomic_load_explicit(&shm->hdr.pteca_kv_prefix_preserved, memory_order_relaxed);
             out->pteca_kv_delta_skips =
                 atomic_load_explicit(&shm->hdr.pteca_kv_delta_skips, memory_order_relaxed);
+            out->infini_tail_docs =
+                atomic_load_explicit(&shm->hdr.infini_tail_docs, memory_order_relaxed);
+            out->infini_tail_tokens =
+                atomic_load_explicit(&shm->hdr.infini_tail_tokens, memory_order_relaxed);
+            out->infini_tail_builds =
+                atomic_load_explicit(&shm->hdr.infini_tail_builds, memory_order_relaxed);
+            out->infini_tail_build_us =
+                atomic_load_explicit(&shm->hdr.infini_tail_build_us, memory_order_relaxed);
+            out->infini_tail_hits =
+                atomic_load_explicit(&shm->hdr.infini_tail_hits, memory_order_relaxed);
+            out->pteca_kv_prefix_breaks =
+                atomic_load_explicit(&shm->hdr.pteca_kv_prefix_breaks, memory_order_relaxed);
+            out->pteca_kv_ledger_reused =
+                atomic_load_explicit(&shm->hdr.pteca_kv_ledger_reused, memory_order_relaxed);
+            out->pteca_kv_ledger_new =
+                atomic_load_explicit(&shm->hdr.pteca_kv_ledger_new, memory_order_relaxed);
+            out->pteca_kv_ledger_bytes =
+                atomic_load_explicit(&shm->hdr.pteca_kv_ledger_bytes, memory_order_relaxed);
         }
     }
 }

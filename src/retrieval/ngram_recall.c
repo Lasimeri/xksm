@@ -227,6 +227,7 @@ xksm_status xksm_ngram_recall(xksm *x, const char *text, const xksm_ngram_opts *
     uint64_t infini_queries = 0;
     uint64_t total_bi = 0, total_tri = 0, total_quad = 0, total_inf = 0;
     uint64_t per_tok_emb_recalled = 0;
+    uint64_t tail_hits = 0;
     uint32_t max_inf_len = 0;
 
     for (size_t pos = 1u; pos < ntoks; ++pos) {
@@ -271,6 +272,8 @@ xksm_status xksm_ngram_recall(xksm *x, const char *text, const xksm_ngram_opts *
         infini_queries++;
         if (!art_infini_match(x->art, tids, ntoks, pos, max_order, &ih))
             continue;
+        if (ih.tail_len >= 2u)
+            tail_hits++;
 
         if (ih.bi_occ > 0 && ih.bi_n_docs > 0) {
             double r2 = 1.0 / log2(2.0 + (double)ih.bi_occ);
@@ -343,6 +346,8 @@ xksm_status xksm_ngram_recall(xksm *x, const char *text, const xksm_ngram_opts *
     out->total_quad_hits = total_quad;
     out->total_infini_hits = total_inf;
     out->max_infini_len = max_inf_len;
+    out->tail_infini_hits = tail_hits;
+    art_telem_add_infini_tail_hits(x->art, tail_hits);
 
     free(tids);
     free(toks);

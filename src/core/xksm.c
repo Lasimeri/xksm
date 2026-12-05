@@ -227,6 +227,13 @@ void xksm_telemetry_record_kv_cache(xksm *x, uint64_t prefix_preserved, uint64_t
         art_telem_record_kv_cache(x->art, prefix_preserved, delta_skips);
 }
 
+void xksm_telemetry_record_kv_ledger(xksm *x, uint64_t prefix_ok, uint64_t prefix_breaks,
+                                     uint64_t reused, uint64_t fresh, uint64_t bytes)
+{
+    if (x && x->art)
+        art_telem_record_kv_ledger(x->art, prefix_ok, prefix_breaks, reused, fresh, bytes);
+}
+
 void xksm_telemetry_record_io(xksm *x, uint64_t bytes_read, uint64_t bytes_written)
 {
     if (x && x->art)

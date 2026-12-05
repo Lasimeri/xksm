@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Branchless ASCII token table: [a-z0-9_] mapped to lowercase, everything else 0. */
@@ -239,41 +240,53 @@ static const art_infini_hdr *infini_hdr_locked(const art_db *db)
     return h;
 }
 
-xksm_status art_infini_build(art_db *db)
-{
-    if (!db)
-        return XKSM_EINVAL;
-    if (db->read_only)
-        return art__fail(db, XKSM_EINVAL, "infini: read-only store");
+/* ---- corpus collection, shared by infini.idx and the in-RAM tail tier ------------------ */
 
-    /* Snapshot active memories under read lock into a flat reversed-token corpus */
-    (void)art_refresh(db);
-    pthread_rwlock_rdlock(&db->rwlock);
-    uint64_t n_slots = db->sb.mem_slot_count;
+typedef struct infini_corpus {
+    uint32_t *tok;        /* reversed tokens per document, 0 sentinel after each */
+    size_t tok_n, tok_cap;
+    uint32_t *doc_starts; /* doc_n + 1 entries once collected */
+    int64_t *doc_ids;     /* increasing: documents are collected in slot order, slot = id - 1 */
+    int64_t *doc_ts;
+    size_t doc_n, doc_cap;
+} infini_corpus;
+
+static void corpus_free(infini_corpus *c)
+{
+    free(c->tok);
+    free(c->doc_starts);
+    free(c->doc_ids);
+    free(c->doc_ts);
+    memset(c, 0, sizeof *c);
+}
+
+/* Tokenize the active memories in slots [slot_lo, slot_hi) into c. Caller holds db->rwlock
+ * (read or write). Returns 0 on allocation failure (c is then freed). */
+static int corpus_collect(art_db *db, uint64_t slot_lo, uint64_t slot_hi, infini_corpus *c)
+{
+    memset(c, 0, sizeof *c);
+    c->tok_cap = 4096u;
+    c->doc_cap = 256u;
+    c->tok = malloc(c->tok_cap * sizeof *c->tok);
+    c->doc_starts = malloc((c->doc_cap + 1u) * sizeof *c->doc_starts);
+    c->doc_ids = malloc(c->doc_cap * sizeof *c->doc_ids);
+    c->doc_ts = malloc(c->doc_cap * sizeof *c->doc_ts);
+    if (!c->tok || !c->doc_starts || !c->doc_ids || !c->doc_ts) {
+        corpus_free(c);
+        return 0;
+    }
     const art_meta_hot *mh = (const art_meta_hot *)db->meta_hot.ptr;
     const uint8_t *text_base = (const uint8_t *)db->text.ptr;
     uint64_t text_len = db->sb.text_slab_len;
+    if (slot_hi > db->sb.mem_slot_count)
+        slot_hi = db->sb.mem_slot_count;
+    if (!mh || !text_base)
+        slot_hi = slot_lo;
 
-    size_t tok_cap = 4096u, tok_n = 0;
-    size_t doc_cap = 256u, doc_n = 0;
-    uint32_t *tok = malloc(tok_cap * sizeof *tok);
-    uint32_t *doc_starts = malloc((doc_cap + 1u) * sizeof *doc_starts);
-    int64_t *doc_ids = malloc(doc_cap * sizeof *doc_ids);
-    int64_t *doc_ts = malloc(doc_cap * sizeof *doc_ts);
     uint32_t *doc_buf = NULL;
     size_t doc_buf_cap = 0;
-
-    if (!tok || !doc_starts || !doc_ids || !doc_ts) {
-        pthread_rwlock_unlock(&db->rwlock);
-        free(tok);
-        free(doc_starts);
-        free(doc_ids);
-        free(doc_ts);
-        return XKSM_ENOMEM;
-    }
-
     int oom = 0;
-    for (uint64_t s = 0; s < n_slots && !oom; ++s) {
+    for (uint64_t s = slot_lo; s < slot_hi && !oom; ++s) {
         if (mh[s].state != XKSM_STATE_ACTIVE || mh[s].id <= 0 || mh[s].text_len == 0)
             continue;
         if (mh[s].text_off + mh[s].text_len > text_len)
@@ -310,69 +323,66 @@ xksm_status art_infini_build(art_db *db)
         if (oom || dn == 0)
             continue;
         /* Guard uint32_t offset range (up to 4B tokens) */
-        if ((uint64_t)tok_n + (uint64_t)dn + 2ull >= (uint64_t)UINT32_MAX)
+        if ((uint64_t)c->tok_n + (uint64_t)dn + 2ull >= (uint64_t)UINT32_MAX)
             break;
 
-        if (doc_n == doc_cap) {
-            size_t nc = doc_cap * 2u;
-            uint32_t *ns = realloc(doc_starts, (nc + 1u) * sizeof *ns);
-            int64_t *ni = realloc(doc_ids, nc * sizeof *ni);
-            int64_t *nt = realloc(doc_ts, nc * sizeof *nt);
+        if (c->doc_n == c->doc_cap) {
+            size_t nc = c->doc_cap * 2u;
+            uint32_t *ns = realloc(c->doc_starts, (nc + 1u) * sizeof *ns);
+            if (ns)
+                c->doc_starts = ns;
+            int64_t *ni = ns ? realloc(c->doc_ids, nc * sizeof *ni) : NULL;
+            if (ni)
+                c->doc_ids = ni;
+            int64_t *nt = ni ? realloc(c->doc_ts, nc * sizeof *nt) : NULL;
+            if (nt)
+                c->doc_ts = nt;
             if (!ns || !ni || !nt) {
-                free(ns);
-                free(ni);
-                free(nt);
                 oom = 1;
                 break;
             }
-            doc_starts = ns;
-            doc_ids = ni;
-            doc_ts = nt;
-            doc_cap = nc;
+            c->doc_cap = nc;
         }
-        while (tok_n + dn + 1u > tok_cap) {
-            size_t nc = tok_cap * 2u;
-            uint32_t *nt = realloc(tok, nc * sizeof *nt);
+        while (c->tok_n + dn + 1u > c->tok_cap) {
+            size_t nc = c->tok_cap * 2u;
+            uint32_t *nt = realloc(c->tok, nc * sizeof *nt);
             if (!nt) {
                 oom = 1;
                 break;
             }
-            tok = nt;
-            tok_cap = nc;
+            c->tok = nt;
+            c->tok_cap = nc;
         }
         if (oom)
             break;
 
-        doc_starts[doc_n] = (uint32_t)tok_n;
-        doc_ids[doc_n] = mh[s].id;
-        doc_ts[doc_n] = mh[s].created_us;
-        doc_n++;
+        c->doc_starts[c->doc_n] = (uint32_t)c->tok_n;
+        c->doc_ids[c->doc_n] = mh[s].id;
+        c->doc_ts[c->doc_n] = mh[s].created_us;
+        c->doc_n++;
 
         /* Store tokens REVERSED so left-extending Infini-gram suffixes become forward prefixes */
         for (size_t k = dn; k > 0; --k)
-            tok[tok_n++] = doc_buf[k - 1u];
-        tok[tok_n++] = 0u; /* document boundary sentinel */
+            c->tok[c->tok_n++] = doc_buf[k - 1u];
+        c->tok[c->tok_n++] = 0u; /* document boundary sentinel */
     }
-    pthread_rwlock_unlock(&db->rwlock);
     free(doc_buf);
-
     if (oom) {
-        free(tok);
-        free(doc_starts);
-        free(doc_ids);
-        free(doc_ts);
-        return XKSM_ENOMEM;
+        corpus_free(c);
+        return 0;
     }
-    if (doc_n == 0 || tok_n == 0) {
-        free(tok);
-        free(doc_starts);
-        free(doc_ids);
-        free(doc_ts);
-        return XKSM_OK;
-    }
-    doc_starts[doc_n] = (uint32_t)tok_n;
+    c->doc_starts[c->doc_n] = (uint32_t)c->tok_n;
+    return 1;
+}
 
-    /* 16-bit top-radix bucket scatter into sa[0..tok_n) */
+/* Suffix array of c bounded at ART_INFINI_MAX_LEN: 16-bit top-radix bucket scatter, then 3-way
+ * multi-key quicksort per bucket (up to 16 threads when allowed and the corpus is large).
+ * Returns NULL on allocation failure or an empty corpus. */
+static uint32_t *corpus_sort(const infini_corpus *c, int allow_threads)
+{
+    size_t tok_n = c->tok_n;
+    if (tok_n == 0)
+        return NULL;
     uint32_t *sa = malloc(tok_n * sizeof *sa);
     uint32_t *b_off = calloc(65537u, sizeof *b_off);
     uint32_t *b_cur = malloc(65536u * sizeof *b_cur);
@@ -380,34 +390,28 @@ xksm_status art_infini_build(art_db *db)
         free(sa);
         free(b_off);
         free(b_cur);
-        free(tok);
-        free(doc_starts);
-        free(doc_ids);
-        free(doc_ts);
-        return XKSM_ENOMEM;
+        return NULL;
     }
-
     for (size_t i = 0; i < tok_n; ++i)
-        b_off[(tok[i] >> 16) + 1u]++;
+        b_off[(c->tok[i] >> 16) + 1u]++;
     for (uint32_t b = 1u; b <= 65536u; ++b)
         b_off[b] += b_off[b - 1u];
     memcpy(b_cur, b_off, 65536u * sizeof *b_cur);
     for (size_t i = 0; i < tok_n; ++i) {
-        uint32_t bk = tok[i] >> 16;
+        uint32_t bk = c->tok[i] >> 16;
         sa[b_cur[bk]++] = (uint32_t)i;
     }
     free(b_cur);
 
-    /* Parallel bucket suffix sort (16 threads on large corpora, 1 thread on tiny corpora) */
     infini_sort_ctx sctx = {
-        .tok = tok,
+        .tok = c->tok,
         .n_tok = (uint32_t)tok_n,
         .sa = sa,
         .b_off = b_off,
         .next_b = 0u,
     };
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int nth = (tok_n >= 65536u && ncpu > 1) ? (int)(ncpu > 16 ? 16 : ncpu) : 1;
+    int nth = (allow_threads && tok_n >= 65536u && ncpu > 1) ? (int)(ncpu > 16 ? 16 : ncpu) : 1;
     if (nth <= 1) {
         infini_sort_worker(&sctx);
     } else {
@@ -417,10 +421,40 @@ xksm_status art_infini_build(art_db *db)
             if (pthread_create(&th[spawned], NULL, infini_sort_worker, &sctx) == 0)
                 spawned++;
         }
+        if (spawned == 0)
+            infini_sort_worker(&sctx);
         for (int t = 0; t < spawned; ++t)
             pthread_join(th[t], NULL);
     }
     free(b_off);
+    return sa;
+}
+
+xksm_status art_infini_build(art_db *db)
+{
+    if (!db)
+        return XKSM_EINVAL;
+    if (db->read_only)
+        return art__fail(db, XKSM_EINVAL, "infini: read-only store");
+
+    /* Snapshot active memories under read lock into a flat reversed-token corpus */
+    (void)art_refresh(db);
+    pthread_rwlock_rdlock(&db->rwlock);
+    infini_corpus c;
+    int collected = corpus_collect(db, 0, db->sb.mem_slot_count, &c);
+    pthread_rwlock_unlock(&db->rwlock);
+    if (!collected)
+        return XKSM_ENOMEM;
+    if (c.doc_n == 0 || c.tok_n == 0) {
+        corpus_free(&c);
+        return XKSM_OK;
+    }
+    uint32_t *sa = corpus_sort(&c, 1);
+    if (!sa) {
+        corpus_free(&c);
+        return XKSM_ENOMEM;
+    }
+    size_t tok_n = c.tok_n, doc_n = c.doc_n;
 
     /* Write infini.idx atomically via streaming write (avoids doubling peak RAM on 23M tokens) */
     uint64_t tok_off = align64(sizeof(art_infini_hdr));
@@ -454,11 +488,11 @@ xksm_status art_infini_build(art_db *db)
         } else {
             if (ftruncate(fd, (off_t)total_sz) != 0 ||
                 !art__pwrite_all(fd, &hdr, sizeof hdr, 0u) ||
-                !art__pwrite_all(fd, tok, tok_n * sizeof(uint32_t), tok_off) ||
+                !art__pwrite_all(fd, c.tok, tok_n * sizeof(uint32_t), tok_off) ||
                 !art__pwrite_all(fd, sa, tok_n * sizeof(uint32_t), sa_off) ||
-                !art__pwrite_all(fd, doc_starts, (doc_n + 1u) * sizeof(uint32_t), ds_off) ||
-                !art__pwrite_all(fd, doc_ids, doc_n * sizeof(int64_t), di_off) ||
-                !art__pwrite_all(fd, doc_ts, doc_n * sizeof(int64_t), dt_off) ||
+                !art__pwrite_all(fd, c.doc_starts, (doc_n + 1u) * sizeof(uint32_t), ds_off) ||
+                !art__pwrite_all(fd, c.doc_ids, doc_n * sizeof(int64_t), di_off) ||
+                !art__pwrite_all(fd, c.doc_ts, doc_n * sizeof(int64_t), dt_off) ||
                 fsync(fd) != 0)
                 ok = 0;
             close(fd);
@@ -470,10 +504,7 @@ xksm_status art_infini_build(art_db *db)
     }
 
     free(sa);
-    free(tok);
-    free(doc_starts);
-    free(doc_ids);
-    free(doc_ts);
+    corpus_free(&c);
 
     if (!ok)
         return art__fail(db, XKSM_EIO, "infini: cannot write infini.idx");
@@ -520,6 +551,95 @@ int art_infini_has(art_db *db, uint64_t *n_tokens_out, uint64_t *n_docs_out)
     return ok;
 }
 
+/* ---- live tail tier: memories newer than infini.idx, indexed in RAM ------------------- */
+
+/* Newest slots indexed by the tail tier when infini.idx is missing or far behind; the
+ * harness rebuilds infini.idx every auto_rebuild_threshold (default 500) new memories. */
+#define ART_INFINI_TAIL_MAX_SLOTS 65536u
+
+struct art_infini_tail {
+    uint64_t key_slots;       /* mem_slot_count when built */
+    int64_t key_main_last;    /* last memory id in infini.idx (0 = no infini.idx) */
+    uint64_t key_main_tokens; /* infini.idx token count (detects a rebuild) */
+    infini_corpus c;
+    uint32_t *sa;
+};
+
+void art_infini_tail_free(art_db *db)
+{
+    if (!db || !db->infini_tail)
+        return;
+    corpus_free(&db->infini_tail->c);
+    free(db->infini_tail->sa);
+    free(db->infini_tail);
+    db->infini_tail = NULL;
+}
+
+static uint64_t mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+/* The tail tier for the current store state, rebuilt when memories were added or infini.idx
+ * changed. Caller holds db->rwlock (read or write) and db->infini_tail_mu. NULL = empty tail. */
+static const struct art_infini_tail *tail_locked(art_db *db, const art_infini_hdr *h)
+{
+    int64_t main_last = 0;
+    uint64_t main_tokens = 0;
+    if (h) {
+        const int64_t *ids = (const int64_t *)((const uint8_t *)db->infini.ptr + h->doc_ids_off);
+        main_last = ids[h->n_docs - 1u];
+        main_tokens = h->n_tokens;
+    }
+    uint64_t n_slots = db->sb.mem_slot_count;
+    struct art_infini_tail *t = db->infini_tail;
+    if (!t || t->key_slots != n_slots || t->key_main_last != main_last ||
+        t->key_main_tokens != main_tokens) {
+        art_infini_tail_free(db);
+        uint64_t lo = main_last > 0 ? (uint64_t)main_last : 0ull; /* first slot with id > main_last */
+        if (n_slots > ART_INFINI_TAIL_MAX_SLOTS && lo < n_slots - ART_INFINI_TAIL_MAX_SLOTS)
+            lo = n_slots - ART_INFINI_TAIL_MAX_SLOTS;
+        t = calloc(1, sizeof *t);
+        if (!t)
+            return NULL;
+        t->key_slots = n_slots;
+        t->key_main_last = main_last;
+        t->key_main_tokens = main_tokens;
+        if (lo < n_slots) {
+            uint64_t t0 = mono_us();
+            if (!corpus_collect(db, lo, n_slots, &t->c)) {
+                free(t);
+                return NULL;
+            }
+            if (t->c.tok_n) {
+                t->sa = corpus_sort(&t->c, 0);
+                if (!t->sa) {
+                    corpus_free(&t->c);
+                    free(t);
+                    return NULL;
+                }
+            }
+            art_telem_record_infini_tail(db, t->c.doc_n, t->c.tok_n, mono_us() - t0);
+        }
+        db->infini_tail = t;
+    }
+    return (t->sa && t->c.doc_n) ? t : NULL;
+}
+
+/* ---- matching over the main index and the tail tier ----------------------------------- */
+
+typedef struct infini_view {
+    const uint32_t *tok;
+    const uint32_t *sa;
+    const uint32_t *doc_starts;
+    const int64_t *doc_ids;
+    const int64_t *doc_ts;
+    uint64_t n_tok;
+    uint64_t n_docs;
+} infini_view;
+
 static uint64_t locate_doc_idx(const uint32_t *doc_starts, uint64_t n_docs, uint32_t pos)
 {
     uint64_t lo = 0, hi = n_docs;
@@ -533,34 +653,75 @@ static uint64_t locate_doc_idx(const uint32_t *doc_starts, uint64_t n_docs, uint
     return lo;
 }
 
-static uint32_t sample_range_docs(const uint32_t *sa, const uint32_t *doc_starts,
-                                  const int64_t *doc_ids, const int64_t *doc_ts, uint64_t n_docs,
-                                  uint64_t lo, uint64_t hi, int64_t *ids_out, int64_t *ts_out,
-                                  uint32_t max_out)
+/* Narrow the suffix interval one token at a time leftwards from pos. Returns the matched depth
+ * d; for k < d, [lo_k[k], hi_k[k]) holds every suffix matching the k + 1 tokens ending at pos. */
+static uint32_t view_walk(const infini_view *v, const uint32_t *tok_ids, size_t pos,
+                          uint32_t max_order, uint64_t *lo_k, uint64_t *hi_k)
+{
+    uint64_t lo = 0, hi = v->n_tok;
+    uint32_t n_tok = (uint32_t)v->n_tok, d = 0;
+    for (uint32_t k = 0; k < max_order && (size_t)k <= pos; ++k) {
+        uint32_t want = tok_ids[pos - (size_t)k];
+        if (want == 0u)
+            break;
+        uint64_t l = lo, r = hi;
+        while (l < r) { /* lower bound: first suffix whose token k is >= want */
+            uint64_t m = l + ((r - l) >> 1);
+            if (tok_at(v->tok, n_tok, v->sa[m], k) < want)
+                l = m + 1ull;
+            else
+                r = m;
+        }
+        uint64_t nlo = l;
+        r = hi;
+        while (l < r) { /* upper bound: first suffix whose token k is > want */
+            uint64_t m = l + ((r - l) >> 1);
+            if (tok_at(v->tok, n_tok, v->sa[m], k) <= want)
+                l = m + 1ull;
+            else
+                r = m;
+        }
+        if (nlo >= l)
+            break;
+        lo = lo_k[k] = nlo;
+        hi = hi_k[k] = l;
+        d = k + 1u;
+    }
+    return d;
+}
+
+/* Append up to max_out distinct memory ids from suffixes [lo, hi) to ids[0..n), sampling with
+ * a stride on large ranges. Returns the new count. */
+static uint32_t view_docs(const infini_view *v, uint64_t lo, uint64_t hi, int64_t *ids,
+                          int64_t *ts, uint32_t n, uint32_t max_out)
 {
     uint64_t cnt = hi - lo;
-    if (cnt == 0)
-        return 0u;
+    if (cnt == 0 || n >= max_out)
+        return n;
     uint64_t stride = (cnt > (uint64_t)max_out * 4ull) ? (cnt / ((uint64_t)max_out * 4ull)) : 1ull;
-    uint32_t n = 0;
     for (uint64_t idx = lo; idx < hi && n < max_out; idx += stride) {
-        uint64_t d = locate_doc_idx(doc_starts, n_docs, sa[idx]);
-        int64_t mid = doc_ids[d];
+        uint64_t d = locate_doc_idx(v->doc_starts, v->n_docs, v->sa[idx]);
+        int64_t mid = v->doc_ids[d];
         int dup = 0;
         for (uint32_t j = 0; j < n; ++j) {
-            if (ids_out[j] == mid) {
+            if (ids[j] == mid) {
                 dup = 1;
                 break;
             }
         }
         if (!dup) {
-            ids_out[n] = mid;
-            if (ts_out)
-                ts_out[n] = doc_ts[d];
+            ids[n] = mid;
+            if (ts)
+                ts[n] = v->doc_ts[d];
             n++;
         }
     }
     return n;
+}
+
+static uint32_t sat32(uint64_t v)
+{
+    return v > UINT32_MAX ? UINT32_MAX : (uint32_t)v;
 }
 
 int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
@@ -577,83 +738,77 @@ int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
         (void)art_refresh(db);
         pthread_rwlock_rdlock(&db->rwlock);
     }
+    pthread_mutex_lock(&db->infini_tail_mu);
+
+    /* views[0] = tail tier (fresher memories first), views[1] = infini.idx */
+    infini_view views[2];
+    uint32_t nv = 0;
+    const struct art_infini_tail *t = NULL;
     const art_infini_hdr *h = infini_hdr_locked(db);
-    if (!h) {
-        if (need_lock)
-            pthread_rwlock_unlock(&db->rwlock);
-        return 0;
+    t = tail_locked(db, h);
+    int tail_ix = -1;
+    if (t) {
+        views[nv] = (infini_view){t->c.tok, t->sa, t->c.doc_starts, t->c.doc_ids, t->c.doc_ts,
+                                  (uint64_t)t->c.tok_n, (uint64_t)t->c.doc_n};
+        tail_ix = (int)nv++;
+    }
+    if (h) {
+        const uint8_t *base = (const uint8_t *)db->infini.ptr;
+        views[nv++] = (infini_view){(const uint32_t *)(base + h->tok_off),
+                                    (const uint32_t *)(base + h->sa_off),
+                                    (const uint32_t *)(base + h->doc_starts_off),
+                                    (const int64_t *)(base + h->doc_ids_off),
+                                    (const int64_t *)(base + h->doc_ts_off), h->n_tokens,
+                                    h->n_docs};
     }
 
-    const uint8_t *base = (const uint8_t *)db->infini.ptr;
-    const uint32_t *tok = (const uint32_t *)(base + h->tok_off);
-    const uint32_t *sa = (const uint32_t *)(base + h->sa_off);
-    const uint32_t *doc_starts = (const uint32_t *)(base + h->doc_starts_off);
-    const int64_t *doc_ids = (const int64_t *)(base + h->doc_ids_off);
-    const int64_t *doc_ts = (const int64_t *)(base + h->doc_ts_off);
-    uint32_t n_tok = (uint32_t)h->n_tokens;
-    uint64_t n_docs = h->n_docs;
+    uint64_t lo_k[2][ART_INFINI_MAX_LEN], hi_k[2][ART_INFINI_MAX_LEN];
+    uint32_t depth[2] = {0u, 0u}, best = 0;
+    for (uint32_t v = 0; v < nv; ++v) {
+        depth[v] = view_walk(&views[v], tok_ids, pos, max_order, lo_k[v], hi_k[v]);
+        if (depth[v] > best)
+            best = depth[v];
+    }
+    if (tail_ix >= 0)
+        out->tail_len = depth[tail_ix];
 
-    uint64_t lo = 0, hi = h->n_tokens;
-    uint64_t best_lo = 0, best_hi = 0;
-    uint32_t best_len = 0;
-
-    for (uint32_t k = 0; k < max_order && (size_t)k <= pos; ++k) {
-        uint32_t want = tok_ids[pos - (size_t)k];
-        if (want == 0u)
-            break;
-        /* Lower bound: first index in [lo, hi) with tok[sa[m] + k] >= want */
-        uint64_t l = lo, r = hi;
-        while (l < r) {
-            uint64_t m = l + ((r - l) >> 1);
-            if (tok_at(tok, n_tok, sa[m], k) < want)
-                l = m + 1ull;
-            else
-                r = m;
-        }
-        uint64_t nlo = l;
-        /* Upper bound: first index in [nlo, hi) with tok[sa[m] + k] > want */
-        l = nlo;
-        r = hi;
-        while (l < r) {
-            uint64_t m = l + ((r - l) >> 1);
-            if (tok_at(tok, n_tok, sa[m], k) <= want)
-                l = m + 1ull;
-            else
-                r = m;
-        }
-        uint64_t nhi = l;
-        if (nlo >= nhi)
-            break;
-
-        lo = nlo;
-        hi = nhi;
-        best_lo = lo;
-        best_hi = hi;
-        best_len = k + 1u;
-        uint32_t occ = (hi - lo > UINT32_MAX) ? UINT32_MAX : (uint32_t)(hi - lo);
-        if (best_len == 2u) {
-            out->bi_occ = occ;
-            out->bi_n_docs = sample_range_docs(sa, doc_starts, doc_ids, doc_ts, n_docs, lo, hi,
-                                               out->bi_doc_ids, NULL, 16u);
-        } else if (best_len == 3u) {
-            out->tri_occ = occ;
-            out->tri_n_docs = sample_range_docs(sa, doc_starts, doc_ids, doc_ts, n_docs, lo, hi,
-                                                out->tri_doc_ids, NULL, 16u);
-        } else if (best_len == 4u) {
-            out->quad_occ = occ;
-            out->quad_n_docs = sample_range_docs(sa, doc_starts, doc_ids, doc_ts, n_docs, lo, hi,
-                                                 out->quad_doc_ids, NULL, 16u);
-        }
+    /* Fixed orders 2, 3, 4: exact occurrences summed over both tiers, up to 16 memory ids */
+    uint32_t *occ_out[3] = {&out->bi_occ, &out->tri_occ, &out->quad_occ};
+    uint32_t *nd_out[3] = {&out->bi_n_docs, &out->tri_n_docs, &out->quad_n_docs};
+    int64_t *ids_out[3] = {out->bi_doc_ids, out->tri_doc_ids, out->quad_doc_ids};
+    for (uint32_t o = 2u; o <= 4u; ++o) {
+        uint64_t occ = 0;
+        uint32_t n = 0;
+        for (uint32_t v = 0; v < nv; ++v)
+            if (depth[v] >= o)
+                occ += hi_k[v][o - 1u] - lo_k[v][o - 1u];
+        if (occ == 0)
+            continue;
+        for (uint32_t v = 0; v < nv; ++v)
+            if (depth[v] >= o)
+                n = view_docs(&views[v], lo_k[v][o - 1u], hi_k[v][o - 1u], ids_out[o - 2u], NULL,
+                              n, 16u);
+        *occ_out[o - 2u] = sat32(occ);
+        *nd_out[o - 2u] = n;
     }
 
-    if (best_len >= 2u && best_hi > best_lo) {
-        out->matched_len = best_len;
-        out->occurrences =
-            (best_hi - best_lo > UINT32_MAX) ? UINT32_MAX : (uint32_t)(best_hi - best_lo);
-        out->n_docs = sample_range_docs(sa, doc_starts, doc_ids, doc_ts, n_docs, best_lo, best_hi,
-                                        out->doc_ids, out->doc_ts, ART_INFINI_MAX_DOCS);
+    /* Longest dynamic k-gram over both tiers */
+    if (best >= 2u) {
+        uint64_t occ = 0;
+        uint32_t n = 0;
+        for (uint32_t v = 0; v < nv; ++v)
+            if (depth[v] == best)
+                occ += hi_k[v][best - 1u] - lo_k[v][best - 1u];
+        for (uint32_t v = 0; v < nv; ++v)
+            if (depth[v] == best)
+                n = view_docs(&views[v], lo_k[v][best - 1u], hi_k[v][best - 1u], out->doc_ids,
+                              out->doc_ts, n, ART_INFINI_MAX_DOCS);
+        out->matched_len = best;
+        out->occurrences = sat32(occ);
+        out->n_docs = n;
     }
 
+    pthread_mutex_unlock(&db->infini_tail_mu);
     if (need_lock)
         pthread_rwlock_unlock(&db->rwlock);
     return out->matched_len >= 2u;

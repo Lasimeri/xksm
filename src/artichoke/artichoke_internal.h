@@ -263,7 +263,18 @@ typedef struct art_telem_hdr {
     _Atomic uint64_t infini_max_match_len;
     _Atomic uint64_t pteca_kv_prefix_preserved;
     _Atomic uint64_t pteca_kv_delta_skips;
-    uint8_t pad[4096 - 384 - 128 - 128 - 104 - 96];
+    /* v3 extension (former padding, zero in older files): live Infini-gram tail tier and
+     * append-only context ledger (prefix stability of injected context across requests) */
+    _Atomic uint64_t infini_tail_docs;
+    _Atomic uint64_t infini_tail_tokens;
+    _Atomic uint64_t infini_tail_builds;
+    _Atomic uint64_t infini_tail_build_us;
+    _Atomic uint64_t infini_tail_hits;
+    _Atomic uint64_t pteca_kv_prefix_breaks;
+    _Atomic uint64_t pteca_kv_ledger_reused;
+    _Atomic uint64_t pteca_kv_ledger_new;
+    _Atomic uint64_t pteca_kv_ledger_bytes;
+    uint8_t pad[4096 - 384 - 128 - 128 - 104 - 96 - 72];
 } art_telem_hdr;
 
 _Static_assert(sizeof(art_telem_hdr) == 4096, "art_telem_hdr must be exactly 4096 bytes");
@@ -332,6 +343,10 @@ struct art_db {
     art_mmap ngrams;    /* optional FastText-style char 3..5-gram F16 subword table */
     art_mmap mgrams;    /* optional multi-order word bi/tri/quad F16 embedding table (mgrams.f16) */
     art_mmap infini;    /* optional dynamic Infini-gram suffix array index (infini.idx) */
+    /* In-RAM Infini-gram tail tier: suffix array over memories newer than infini.idx
+     * (ids > its last indexed id), rebuilt lazily when the store or infini.idx changes */
+    pthread_mutex_t infini_tail_mu;
+    struct art_infini_tail *infini_tail;
     art_mmap lex;
     art_mmap lineage;   /* optional 32 B/slot temporal validity & lineage slab (Phase 7) */
     art_mmap telem;     /* optional lock-free cross-process telemetry.bin (4 KiB + 64x2 KiB ring) */

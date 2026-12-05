@@ -3682,12 +3682,12 @@ int xksm_cli_ngram_recall(int argc, char **argv)
         return 1;
     }
     printf("ngram-recall mode=%s query_tokens=%llu per_tok_embeds=%llu hits=%zu "
-           "bi=%llu tri=%llu quad=%llu infini=%llu max_k=%u\n",
+           "bi=%llu tri=%llu quad=%llu infini=%llu max_k=%u tail=%llu\n",
            no.mode == XKSM_NGRAM_MODE_BT ? "ngram_bt" : "ngram_full",
            (unsigned long long)nr.query_tokens, (unsigned long long)nr.per_tok_embeds_recalled,
            nr.count, (unsigned long long)nr.total_bi_hits, (unsigned long long)nr.total_tri_hits,
            (unsigned long long)nr.total_quad_hits, (unsigned long long)nr.total_infini_hits,
-           nr.max_infini_len);
+           nr.max_infini_len, (unsigned long long)nr.tail_infini_hits);
     for (size_t i = 0; i < nr.count; ++i) {
         const xksm_ngram_hit *nh = &nr.hits[i];
         xksm_memory mem = {0};

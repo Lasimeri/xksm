@@ -333,7 +333,21 @@ pub struct xksm_telemetry {
     pub pteca_infini_hits: u64,
     pub pteca_kv_prefix_preserved: u64,
     pub pteca_kv_delta_skips: u64,
+    pub infini_tail_docs: u64,
+    pub infini_tail_tokens: u64,
+    pub infini_tail_builds: u64,
+    pub infini_tail_build_us: u64,
+    pub infini_tail_hits: u64,
+    pub pteca_kv_prefix_breaks: u64,
+    pub pteca_kv_ledger_reused: u64,
+    pub pteca_kv_ledger_new: u64,
+    pub pteca_kv_ledger_bytes: u64,
 }
+
+/* xksm_telemetry_get writes the whole C struct into this one: a size drift is memory corruption.
+ * 1168 = sizeof(xksm_telemetry) on x86_64 (measured with tcc against include/xksm.h). */
+const _: () = assert!(std::mem::size_of::<xksm_telemetry>() == 1168);
+const _: () = assert!(std::mem::size_of::<xksm_hook_event>() == 2048);
 
 #[repr(C)]
 #[derive(Clone, Copy)]

@@ -624,6 +624,7 @@ typedef struct xksm_ngram_result {
     uint64_t total_quad_hits;
     uint64_t total_infini_hits;
     uint32_t max_infini_len;
+    uint64_t tail_infini_hits;  /* query positions matched in the live tail tier */
 } xksm_ngram_result;
 
 xksm_status xksm_ngram_recall(xksm *db, const char *text, const xksm_ngram_opts *opts,
@@ -868,6 +869,17 @@ typedef struct xksm_telemetry {
     /* KV-cache-safe append-only per-token augmentation counters */
     uint64_t pteca_kv_prefix_preserved;
     uint64_t pteca_kv_delta_skips;
+    /* Live Infini-gram tail tier (memories newer than infini.idx) */
+    uint64_t infini_tail_docs;
+    uint64_t infini_tail_tokens;
+    uint64_t infini_tail_builds;
+    uint64_t infini_tail_build_us;
+    uint64_t infini_tail_hits;
+    /* Append-only context ledger: request k is a prefix of request k+1 */
+    uint64_t pteca_kv_prefix_breaks;
+    uint64_t pteca_kv_ledger_reused;
+    uint64_t pteca_kv_ledger_new;
+    uint64_t pteca_kv_ledger_bytes;
 } xksm_telemetry;
 
 typedef struct xksm_hook_event {
@@ -907,6 +919,11 @@ void xksm_telemetry_record_pteca(xksm *db, uint64_t tok_ingested, uint64_t tok_g
                                  uint64_t infini_hits, uint64_t infini_queries,
                                  uint64_t infini_max_len);
 void xksm_telemetry_record_kv_cache(xksm *db, uint64_t prefix_preserved, uint64_t delta_skips);
+/* Append-only context ledger report from a harness: requests whose message list extended
+ * the previous one (preserved), requests that broke it, injections re-sent unchanged, new
+ * injections, and bytes re-sent from the ledger. */
+void xksm_telemetry_record_kv_ledger(xksm *db, uint64_t prefix_ok, uint64_t prefix_breaks,
+                                     uint64_t reused, uint64_t fresh, uint64_t bytes);
 void xksm_telemetry_record_io(xksm *db, uint64_t bytes_read, uint64_t bytes_written);
 void xksm_telemetry_update_md_sync(xksm *db, uint64_t md_files, uint64_t md_bytes,
                                    uint64_t md_synced, uint64_t md_dirty, int64_t sync_us);

@@ -273,10 +273,12 @@ typedef struct art_infini_hit {
     int64_t tri_doc_ids[16];
     uint32_t quad_n_docs;
     int64_t quad_doc_ids[16];
+    uint32_t tail_len;                       /* longest match found in the in-RAM tail tier */
 } art_infini_hit;
 
 uint32_t art_infini_tok_id(const char *tok, size_t len);
 xksm_status art_infini_build(art_db *db);
+void art_infini_tail_free(art_db *db);
 int art_infini_has(art_db *db, uint64_t *n_tokens_out, uint64_t *n_docs_out);
 int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
                      uint32_t max_order, art_infini_hit *out);
@@ -300,6 +302,10 @@ void art_telem_record_pteca(art_db *db, uint64_t tok_ingested, uint64_t tok_gene
                             uint64_t infini_hits, uint64_t infini_queries,
                             uint64_t infini_max_len);
 void art_telem_record_kv_cache(art_db *db, uint64_t prefix_preserved, uint64_t delta_skips);
+void art_telem_record_infini_tail(art_db *db, uint64_t docs, uint64_t tokens, uint64_t build_us);
+void art_telem_add_infini_tail_hits(art_db *db, uint64_t hits);
+void art_telem_record_kv_ledger(art_db *db, uint64_t prefix_ok, uint64_t prefix_breaks,
+                                uint64_t reused, uint64_t fresh, uint64_t bytes);
 void art_telem_update_md_sync(art_db *db, uint64_t md_files, uint64_t md_bytes,
                               uint64_t md_synced, uint64_t md_dirty, int64_t sync_us);
 void art_telem_update_build(art_db *db, uint32_t state, uint32_t phase, uint32_t trigger,

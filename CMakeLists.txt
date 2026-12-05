@@ -348,3 +348,9 @@ install(DIRECTORY integrations/cursor/ DESTINATION ${CMAKE_INSTALL_DATADIR}/xks-
         USE_SOURCE_PERMISSIONS OPTIONAL)
 install(FILES README.md LICENSE CHANGELOG.md docs/INSTALL.md docs/EMBEDDING.md docs/AGENTS_INTEGRATION.md
         DESTINATION ${CMAKE_INSTALL_DOCDIR} OPTIONAL)
+
+add_executable(test_infini_tail tests/test_infini_tail.c)
+target_link_libraries(test_infini_tail PRIVATE xksm m)
+target_include_directories(test_infini_tail PRIVATE src/core src/artichoke)
+target_compile_options(test_infini_tail PRIVATE ${XKSM_WARN})
+add_test(NAME infini_tail COMMAND test_infini_tail ${CMAKE_CURRENT_BINARY_DIR}/test_infini_tail.art)
