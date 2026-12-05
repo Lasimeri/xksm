@@ -44,6 +44,16 @@ Priority order (user decision 2026-12-05 11:25): X.5 first, then X.1, X.2, X.3, 
       existing runtime CPUID dispatch. Budget: per-token cost below the stream's token interval.
       Model-visible delivery stays at the next request boundary (provider decoding is closed);
       decode-time injection would need a llama.cpp change on the rack, only if the user asks.
+- [ ] X.5b Provider-aware n-grams (user requirement 2026-12-05 11:30): per hook, detect the
+      provider and model from the payload/transcript (Claude Code `message.model`, Codex
+      rollout `model`, omp model id, agy), pick its token type (llama.cpp rack: exact BPE via
+      the server's /tokenize, Qwen family; OpenAI: o200k/cl100k BPE; Anthropic: no public
+      tokenizer, so xksm word tokens + byte-level estimate, stated as approximate), and read
+      the context the provider was given (prompt, history, injected blocks). Map provider tokens
+      onto xksm n-grams (span alignment by byte offsets) so recall keys come from the provider's
+      own token boundaries; retrieve against xksm memories and inject the augmentation in the
+      pre-hook of the next request (append-only, X.1). Per-provider token type recorded in
+      telemetry and the hook event.
 - [ ] X.1 omp `context` ledger: each injected block created once, re-inserted byte-identically
       after its anchor message on every later call; new evidence only at the tail; cleared on
       compaction; persisted per session so a restart keeps the prefix.
