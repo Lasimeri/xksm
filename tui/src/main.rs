@@ -2540,7 +2540,7 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
     let (rt, et) = a.snap.threads;
 
     /* ---- Panel 1 (Top-Left): Memory Tiers, Host RAM, KV-Cache Safety & DB Build ---- */
-    scr.boxed(tl_box, "Memory Tiers, Host RAM & KV-Cache Safety (8MiB L3 | 256MiB RAM)", BORDER);
+    scr.boxed(tl_box, "Memory Tiers, Host RAM & Recall (8MiB L3 | 256MiB RAM)", BORDER);
     let tl = tl_box.inner();
     let l3_cap = tm.l3_budget_bytes.max(8 * 1024 * 1024);
     let l3_pct = if l3_cap > 0 { tm.l3_hot_q4_bytes as f64 * 100.0 / l3_cap as f64 } else { 0.0 };
@@ -2689,10 +2689,9 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
             Style::fg(if tm.md_dirty_count == 0 { GREEN } else { YELLOW }),
         ),
         (
-            "KV-Cache Safe ",
+            "Recall dedup  ",
             format!(
-                "append-only delta | {} preserved | {} delta-skips",
-                fmt_count(tm.pteca_kv_prefix_preserved),
+                "provider cache unobserved | {} cooldown skips",
                 fmt_count(tm.pteca_kv_delta_skips)
             ),
             Style::fg(GREEN),

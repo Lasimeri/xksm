@@ -1,7 +1,7 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ 1 Sess | 2 Recall | 3 Mems | 4 Eng+Hook | 5 Store | 6 Backup | 7 Agents | 8 Config                                                                                                                   │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-┌ Memory Tiers, Host RAM & KV-Cache Safety (8MiB L3 | 256MiB RAM) ─────────────────────────────────┐┌ Multi-Order F16 N-Grams, Infini-Gram & Per-Token Embeddings ─────────────────────────────────────┐
+┌ Memory Tiers, Host RAM & Recall (8MiB L3 | 256MiB RAM) ──────────────────────────────────────────┐┌ Multi-Order F16 N-Grams, Infini-Gram & Per-Token Embeddings ─────────────────────────────────────┐
 │Engine/SIMD   artichoke-v1  avx2+fma+f16c  gen 42  th 8/16                                        ││DB / Vocab    0 DB toks | 0 vocab (0 terms, 0.00 MiB, built 0)                                    │
 │L3 Hot Q4     [░░░░░░░░░░░░]   0.0%  0.00 MiB/8.00 MiB (0 slots)                                  ││F16 Char NG   0.00 MiB F16 (base 64.00 MiB, 0.0x) DISK [N] | 0 char toks (0w)                     │
 │L3 Cold NTA   0.00 MiB non-temporal stream | stride=0 (no L3 evict)                               ││NG Buckets    [░░░░░░░░░░░░]   0.0% (0/0 bkts, d=0)                                               │
@@ -11,7 +11,7 @@
 │Disk Slabs    0.17 MiB UNLIM | F16 0.00 MiB Q4 0.00 MiB Bin 0.00 MiB                              ││Per-Tok Embed INJ:0  REC:0  | in:0  gen:0                                                         │
 │Core & BM25   meta 0.00 MiB text 0.00 MiB lex 0.00 MiB (12 tail) | none (P)                       ││PTECA Hits    bi:0  tri:0  quad:0  infini:0                                                       │
 │Plain-Text MD 0 files (0.00 MiB) | synced 0 | dirty 0 @pending                                    ││NG Usage      [░░░░░░░░░░░░]   0.0% enhanced (0/0)                                                │
-│KV-Cache Safe append-only delta | 0 preserved | 0 delta-skips                                     ││Subword Hits  word:0  bg:0  OOV:0  (DB+F16 ONLY, no .md)                                          │
+│Recall dedup  provider cache unobserved | 0 cooldown skips                                        ││Subword Hits  word:0  bg:0  OOV:0  (DB+F16 ONLY, no .md)                                          │
 │Build / Svc   IDLE/ready/manual 0% (0/0) #/s #KiB/s #ms@never | enabled / ready                   ││Embed Speed   # tok/s  (# live toks | last # us)                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Live Performance, Throughput, I/O Rates & Recall Coherence ──────────────────────────────────────┐┌ Live Hook Monitor [all harnesses] (0/64 | 0 tot) [h filter, Enter inspect] ──────────────────────┐
@@ -52,7 +52,7 @@ Up/Down hook  Enter inspect  h filter  B build  U fold-in  Q Q4+Bin  N RAM/Disk 
 0: 0+1=9,0 1+87=9,0,b 88+112=9,0
 1: 0+1=9,0 8+3=9,0 19+3=9,0 28+3=9,0 31+10=7,0,b 41+3=9,0 51+3=9,0 62+3=9,0 73+3=9,0 199+1=9,0
 2: 0+200=9,0
-3: 0+1=9,0 1+65=9,0,b 66+35=9,0 101+61=9,0,b 162+38=9,0
+3: 0+1=9,0 1+56=9,0,b 57+44=9,0 101+61=9,0,b 162+38=9,0
 4: 0+1=9,0 1+14=0,0,b 15+44=7,0 99+2=9,0 101+14=0,0,b 115+48=7,0 199+1=9,0
 5: 0+1=9,0 1+14=0,0,b 15+50=3,0 99+2=9,0 101+14=0,0,b 115+63=7,0 199+1=9,0
 6: 0+1=9,0 1+14=0,0,b 15+53=8,0 99+2=9,0 101+14=0,0,b 115+37=3,0 199+1=9,0
@@ -62,7 +62,7 @@ Up/Down hook  Enter inspect  h filter  B build  U fold-in  Q Q4+Bin  N RAM/Disk 
 10: 0+1=9,0 1+14=0,0,b 15+54=7,0 99+2=9,0 101+14=0,0,b 115+27=6,0 199+1=9,0
 11: 0+1=9,0 1+14=0,0,b 15+61=3,0 99+2=9,0 101+14=0,0,b 115+29=4,0 199+1=9,0
 12: 0+1=9,0 1+14=0,0,b 15+48=3,0 99+2=9,0 101+14=0,0,b 115+36=3,0 199+1=9,0
-13: 0+1=9,0 1+14=0,0,b 15+47=3,0 99+2=9,0 101+14=0,0,b 115+42=7,0 199+1=9,0
+13: 0+1=9,0 1+14=0,0,b 15+44=3,0 99+2=9,0 101+14=0,0,b 115+42=7,0 199+1=9,0
 14: 0+1=9,0 1+14=0,0,b 15+65=7,0 99+2=9,0 101+14=0,0,b 115+34=8,0 199+1=9,0
 15: 0+200=9,0
 16: 0+1=9,0 1+60=9,0,b 61+40=9,0 101+76=9,0,b 177+23=9,0

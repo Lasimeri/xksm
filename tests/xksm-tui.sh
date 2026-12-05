@@ -258,7 +258,7 @@ EOF
     grep -q '\[SAVED\]' "$w/snap/saved.txt" || return 1
 }
 
-# 9. Unified Tab 4 (4 Eng+Hook): L3 8MiB / RAM 256MiB / KV-Cache Safe / Multi-Order F16 N-Grams / Live Hook Monitor & Payload Inspector
+# 9. Unified Tab 4 (4 Eng+Hook): L3 8MiB / RAM 256MiB / Recall dedup / Multi-Order F16 N-Grams / Live Hook Monitor & Payload Inspector
 reg_engine_and_hooks_tab() {
     w=$D/reg_eh
     [ -d "$w" ] && find "$w" -depth -delete
@@ -279,7 +279,7 @@ EOF
         LC_ALL=C.UTF-8 XKSM_STORE=fixture.art "$T" --dump-tab hooks --size 160x36 fixture.art > "$w/dump-hooks-alias.txt") || return 1
     grep -q 'L3 Hot Q4' "$w/snap/overview.txt" || return 1
     grep -q 'Host RAM Buf' "$w/snap/overview.txt" || return 1
-    grep -q 'KV-Cache Safe' "$w/snap/overview.txt" || return 1
+    grep -q 'Recall dedup' "$w/snap/overview.txt" || return 1
     grep -q 'F16 Char NG' "$w/snap/overview.txt" || return 1
     grep -q 'Bi/Tri/Quad' "$w/snap/overview.txt" || return 1
     grep -q 'Infini-Gram' "$w/snap/overview.txt" || return 1

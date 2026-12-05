@@ -219,7 +219,6 @@ pub struct Telemetry {
     pub pteca_tri_hits: u64,
     pub pteca_quad_hits: u64,
     pub pteca_infini_hits: u64,
-    pub pteca_kv_prefix_preserved: u64,
     pub pteca_kv_delta_skips: u64,
 }
 
@@ -882,7 +881,6 @@ impl Store {
             pteca_tri_hits: raw.pteca_tri_hits,
             pteca_quad_hits: raw.pteca_quad_hits,
             pteca_infini_hits: raw.pteca_infini_hits,
-            pteca_kv_prefix_preserved: raw.pteca_kv_prefix_preserved,
             pteca_kv_delta_skips: raw.pteca_kv_delta_skips,
         }
     }

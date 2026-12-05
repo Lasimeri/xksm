@@ -6,7 +6,7 @@ Native hooks + stdio MCP integration for OpenAI Codex CLI (`codex`, hooks featur
 
 Installed automatically by `tools/install.sh` (or run `xksm setup codex`):
 
-- Installs `~/.codex/hooks.json` wiring `UserPromptSubmit`, `PostToolUse`, `PreCompact`, `Stop`, and `SessionEnd` to `xksm hook --harness codex` (Artichoke zero-SQLite store, `codex` + `codex-trace` namespaces, code-aware hook recall `recall_code = 1`).
+- Installs `~/.codex/hooks.json` wiring `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, and `SessionEnd` to `xksm hook --harness codex` (Artichoke zero-SQLite store, `codex` + `codex-trace` namespaces, code-aware hook recall `recall_code = 1`).
 - Registers the stdio MCP server `xks-memory` via `codex mcp add xks-memory -- ~/.local/bin/xksm mcp --harness codex` (exposing `recall`, `search`, `remember`, `sessions`, and `stats`).
 
 ## Manual Setup

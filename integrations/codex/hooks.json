@@ -56,6 +56,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/share/xks-memory/codex/scripts/xksm-codex-hook",
+            "timeout": 20
+          }
+        ]
+      }
     ]
   }
 }

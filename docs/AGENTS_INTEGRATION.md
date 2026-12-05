@@ -123,9 +123,9 @@ merge** of `xks-memory` into each directory's `mcp.json`.
 | Event | Action |
 |---|---|
 | `before_agent_start` | Sync `xksm hook --harness omp` (`UserPromptSubmit`): anchors prompt, recalls prior turns, records cooldown, stores prompt, returns persisted hidden message. |
-| `tool_result` | Sync `xksm hook --harness omp` (`PostToolUse`): live turn query from prompt + tool name/args/output, returns `{ additionalContext }` at turn tail (KV-cache prefix safe). |
+| `tool_result` | Sync `xksm hook --harness omp` (`PostToolUse`): live turn query from prompt + tool name/args/output, returns `{ additionalContext }` at turn tail (provider cache reuse unverified). |
 | `session_compact` | Sync `xksm hook --harness omp` (`PreCompact`): clears cooldown and arms one-shot post-compaction restore. |
-| `context` | No-op on normal turns; fires once after `session_compact` if an LLM call runs before a new prompt/tool, restoring prior turns at message tail. |
+| `context` | Appends transient recall at the message tail when applicable; provider cache reuse is not observed. |
 | `message_end` | Async storage of assistant text, thinking, tool calls, and tool results with exact timestamps. |
 | `agent_end` | Async `xksm hook --harness omp` (`Stop`) for off-path semantic rebuild checks. |
 
@@ -138,7 +138,7 @@ merge** of `xks-memory` into each directory's `mcp.json`.
 `--no-codex`) or wired via `xksm setup codex` / `xksm-tui` Tab `7 Harnesses & Setup`:
 
 - Non-clobbering JSON merge into `~/.codex/hooks.json` (`mode 0600`) wiring `UserPromptSubmit`,
-  `PostToolUse`, `PreCompact`, `Stop`, and `SessionEnd` to `xksm hook --harness codex`.
+  `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, and `SessionEnd` to `xksm hook --harness codex`.
 - Captures prompts, assistant replies (`codex`), and `PostToolUse` code/tool outputs (`codex-trace`)
   with strict harness isolation and code-preserving hook recall (`recall_code = 1`).
 - Registers stdio MCP server `xks-memory` via `codex mcp add xks-memory -- ~/.local/bin/xksm mcp --harness codex`.

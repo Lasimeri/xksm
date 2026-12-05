@@ -222,8 +222,8 @@ int main(int argc, char **argv)
         return fail("MCP recall ngram_bt / ngram_full verification failed");
     }
 
-    /* 6. Verify KV-cache-safe append-only delta augmentation (Turn 1 emits canonical delta,
-     * Turn 2 skips already-cached IDs without prefix invalidation, PreCompact resets ledger) */
+    /* 6. Verify transient PreTurn recall is returned on repeated calls,
+         * and remains available after compaction. */
     const char *preturn_json =
         "{\"hook_event_name\":\"PreTurn\",\"session_id\":\"kv-sess-1\",\"cwd\":\"/tmp\","
         "\"prompt\":\"persistent distributed state machine scheduler architecture design\"}";
@@ -232,20 +232,21 @@ int main(int argc, char **argv)
              "XKSM_TURN_MIN_BM25=0.0 '%s' hook --harness omp",
              store_path, work_dir, xksm_bin);
     if (run_cmd_capture(cmd, preturn_json, out, sizeof out) != 0 ||
-        strstr(out, "append-only-delta") == NULL) {
+        strstr(out, "hook-context") == NULL) {
         fprintf(stderr, "Turn 1 PreTurn output:\n%s\n", out);
-        return fail("Turn 1 PreTurn missing kv-cache=\"append-only-delta\"");
+        return fail("Turn 1 PreTurn missing delivery=\"hook-context\"");
     }
-    /* Turn 2 with same query: already-cached IDs skipped (KV-cache delta skip, zero bloat) */
-    if (run_cmd_capture(cmd, preturn_json, out, sizeof out) != 0)
-        return fail("Turn 2 PreTurn failed");
+    /* Turn 2 must return context again because the prior context event is transient */
+    if (run_cmd_capture(cmd, preturn_json, out, sizeof out) != 0 ||
+        strstr(out, "hook-context") == NULL)
+        return fail("Turn 2 PreTurn lost transient context");
     /* PreCompact clears session KV ledger so post-compaction re-hydrates cleanly */
     const char *compact_json =
         "{\"hook_event_name\":\"PreCompact\",\"session_id\":\"kv-sess-1\",\"cwd\":\"/tmp\"}";
     if (run_cmd_capture(cmd, compact_json, out, sizeof out) != 0)
         return fail("PreCompact hook failed");
     if (run_cmd_capture(cmd, preturn_json, out, sizeof out) != 0 ||
-        strstr(out, "append-only-delta") == NULL) {
+        strstr(out, "hook-context") == NULL) {
         fprintf(stderr, "Post-compact PreTurn output:\n%s\n", out);
         return fail("Post-compact PreTurn did not re-hydrate delta");
     }
@@ -267,7 +268,7 @@ int main(int argc, char **argv)
         return fail("telemetry after PostGen");
     if (tm.pteca_tokens_generated == 0 || tm.pteca_per_tok_embeds_injected == 0 ||
         tm.pteca_per_tok_embeds_recalled == 0 || tm.infini_max_match_len < 6u ||
-        tm.pteca_kv_prefix_preserved == 0 || tm.pteca_kv_delta_skips == 0) {
+        tm.pteca_kv_prefix_preserved != 0) {
         fprintf(stderr,
                 "telemetry: gen_tok=%llu inj_emb=%llu rec_emb=%llu max_k=%llu kv_pres=%llu kv_skip=%llu\n",
                 (unsigned long long)tm.pteca_tokens_generated,
@@ -276,7 +277,7 @@ int main(int argc, char **argv)
                 (unsigned long long)tm.infini_max_match_len,
                 (unsigned long long)tm.pteca_kv_prefix_preserved,
                 (unsigned long long)tm.pteca_kv_delta_skips);
-        return fail("telemetry v3 PTECA / KV-cache counters not incremented");
+        return fail("telemetry v3 PTECA counters or unverified prefix counter incorrect");
     }
 
     xksm_hook_event hevs[16];

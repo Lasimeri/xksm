@@ -19,11 +19,11 @@
  *                       builds a live turn query (anchored prompt + tool name + bounded args &
  *                       result), surfaces fresh prior omp turns outside cooldown above the
  *                       relevance gate, and returns `{ additionalContext }` (appended at turn
- *                       tail so KV-cache prefixes stay intact).
+ *                       tail; provider cache reuse is not observable here).
  *   session_compact     runs `xksm hook --harness omp` (PreCompact): clears session cooldown in
  *                       kv and arms a one-shot post-compaction context restore.
- *   context             no-op on normal turns (zero copy, zero KV-cache perturbation); fires once
- *                       after `session_compact` if an LLM call runs before a new prompt or tool
+ *   context             appends transient recall before eligible model calls; fires after
+ *                       `session_compact` if an LLM call runs before a new prompt or tool
  *                       result, appending restored prior omp turns at the message tail.
  *   message_end         asynchronously stores assistant text, thinking, tool calls, and tool
  *                       results with each message's exact timestamp.
@@ -206,8 +206,6 @@ export default function xksMemory(pi: any) {
 
   /** one-shot post-compaction restore summaries keyed by session id */
   const compactRestore = new Map<string, string>();
-  /** remember the latest turn tail already handled by before_agent_start/tool_result/context */
-  const lastInjectedTail = new Map<string, string>();
   /** cache last user prompt & assistant step per session for coherent mid-turn queries */
   const sessionPrompt = new Map<string, string>();
   const sessionRecent = new Map<string, string>();
@@ -230,7 +228,6 @@ export default function xksMemory(pi: any) {
         prompt: cleanPrompt,
         turn_context: recentCtx,
       });
-      lastInjectedTail.set(session, `prompt:${cleanPrompt.slice(0, 96)}`);
     } else if (event?.reason === "revive" && cwd) {
       kind = "revive";
       context = callHookSync({
@@ -250,7 +247,7 @@ export default function xksMemory(pi: any) {
         content: context,
         display: false,
         attribution: "agent",
-        details: { harness: HARNESS, session, kind, kvCacheSafe: true, mode: "append-only-delta" },
+        details: { harness: HARNESS, session, kind, mode: "hook-context" },
       },
     };
   });
@@ -262,13 +259,8 @@ export default function xksMemory(pi: any) {
     try {
       const session = sessionId(ctx);
       const toolName = typeof event?.toolName === "string" ? event.toolName : "";
-      if (!toolName || SKIP_TOOL_RECALL.has(toolName)) return;
-      const inpPath = typeof event?.input?.path === "string" ? event.input.path : "";
-      if (inpPath.startsWith("xd://mcp__")) return;
+      if (!toolName) return;
       const toolInput = boundText(renderArgs(event?.input, "", TOOL_INPUT_LIMIT), TOOL_INPUT_LIMIT);
-      if (!toolInput) return;
-      const sig = `pretool:${toolName}:${toolInput.slice(0, 80)}`;
-      if (lastInjectedTail.get(session) === sig) return;
       const context = callHookSync(
         {
           hook_event_name: "PreToolUse",
@@ -281,7 +273,6 @@ export default function xksMemory(pi: any) {
         },
         PRE_TOOL_TIMEOUT_MS,
       );
-      lastInjectedTail.set(session, sig);
       if (!context) return;
       return { additionalContext: context };
     } catch {
@@ -310,7 +301,6 @@ export default function xksMemory(pi: any) {
       tool_response: toolResp,
       turn_context: sessionRecent.get(session) || "",
     });
-    lastInjectedTail.set(session, `tool:${toolName}:${toolResp.slice(0, 80)}`);
     if (!context) return;
     return { additionalContext: context };
   });
@@ -327,18 +317,14 @@ export default function xksMemory(pi: any) {
         ? boundText(stripInjectedRefs(event.compactionEntry.summary), TOOL_SIGNAL_LIMIT)
         : "";
     compactRestore.set(session, summary);
-    lastInjectedTail.delete(session);
   });
 
-  /** Fires right before EVERY model call in omp: guarantees every agentic turn receives dynamic,
+  /** Fires right before EVERY model call in omp: attempts dynamic recall before each eligible model call,
    * contextually coherent recall grounded in the turn + recent conversation context. */
   pi.on("context", (event: any, ctx: any) => {
     if (!Array.isArray(event?.messages) || event.messages.length === 0) return;
     const session = sessionId(ctx);
     const cwd = typeof ctx?.cwd === "string" ? ctx.cwd : "";
-    const lastMsg = event.messages[event.messages.length - 1];
-    /* If an xks-memory message was just injected at the very tail of this turn, do not duplicate. */
-    if (lastMsg && lastMsg.customType === "xks-memory") return;
 
     const extracted = extractRecentContext(event.messages, TURN_CTX_LIMIT);
     if (extracted.prompt) sessionPrompt.set(session, extracted.prompt);
@@ -349,16 +335,7 @@ export default function xksMemory(pi: any) {
     if (hasCompact) compactRestore.delete(session);
 
     const sig = hasCompact ? `compact:${summary.slice(0, 64)}` : extracted.tailSig;
-    if (!sig || (!hasCompact && lastInjectedTail.get(session) === sig)) return;
-    /* Also avoid double-firing immediately after tool_result already attached additionalContext */
-    if (
-      !hasCompact &&
-      lastMsg?.role === "toolResult" &&
-      (lastInjectedTail.get(session) || "").startsWith("tool:")
-    ) {
-      lastInjectedTail.set(session, sig);
-      return;
-    }
+    if (!sig) return;
 
     const context = callHookSync({
       hook_event_name: "PreTurn",
@@ -369,10 +346,9 @@ export default function xksMemory(pi: any) {
       tool_response: hasCompact ? summary : "",
       turn_context: extracted.turnCtx,
     });
-    lastInjectedTail.set(session, sig);
     if (!context) return;
     /* Append-only delta at message tail ONLY: never mutate, filter, or rewrite any earlier
-     * message in event.messages[0..N-1] so cloud/harness KV prefix caches hit 100%. */
+     * message in event.messages[0..N-1] so earlier message objects stay unchanged; provider cache reuse is not observable here. */
     return {
       messages: [
         ...event.messages,
@@ -386,8 +362,8 @@ export default function xksMemory(pi: any) {
             harness: HARNESS,
             session,
             kind: hasCompact ? "post-compact" : "pre-turn",
-            kvCacheSafe: true,
-            mode: "append-only-delta",
+            providerCache: "unobserved",
+            mode: "hook-context",
           },
           timestamp: Date.now(),
         },

@@ -149,6 +149,7 @@ post_out3=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tm
 check "PreCompact resets cooldown for re-injection" 1 "$(printf '%s' "$post_out3" | grep -c 'session sess-one')"
 check "mid-turn session file" 1 "$(find "$XKSM_HOME/claude-code" -path '*_sess-three/*_tool_result_*.md' | wc -l | tr -d ' ')"
 
+
 # AGY harness: transcript backfill, PreInvocation per-turn injectSteps, cooldown, CHECKPOINT reset, Stop allow, harness isolation
 BRAIN=$D/agy_brain
 mkdir -p "$BRAIN/agy-prev/.system_generated/logs"
@@ -488,6 +489,13 @@ DOC_OUT=$("$X" doctor)
 check "doctor passes on healthy store" 0 $?
 DOC_WARN_LINES=$(printf '%s\n' "$DOC_OUT" | grep -c '^\[WARN\]' || true)
 check "doctor warning summary matches printed [WARN] lines" 1 "$(printf '%s\n' "$DOC_OUT" | grep -c "doctor summary: 0 failed, ${DOC_WARN_LINES} warnings")"
+
+# PreToolUse: both harnesses recall from tool input without blocking the tool.
+for pre_h in claude-code codex; do
+    printf 'pretoolmarker782 lattice cache eviction context' | "$X" turn --harness "$pre_h" --session pre-old --role assistant --cwd /tmp/pre > /dev/null
+    pre_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | "$X" hook --harness "$pre_h")
+    check "$pre_h PreToolUse context" 1 "$(printf '%s' "$pre_out" | grep -c '"hookEventName":"PreToolUse".*additionalContext.*pretoolmarker782')"
+done
 
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]
