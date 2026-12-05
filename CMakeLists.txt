@@ -87,6 +87,7 @@ add_library(xksm
   src/vector/store.c
   src/retrieval/hybrid.c
   src/retrieval/ngram_recall.c
+  src/retrieval/stream.c
   src/semantic/linalg.c
   src/semantic/sparse.c
   src/semantic/rsvd.c
@@ -354,3 +355,9 @@ target_link_libraries(test_infini_tail PRIVATE xksm m)
 target_include_directories(test_infini_tail PRIVATE src/core src/artichoke)
 target_compile_options(test_infini_tail PRIVATE ${XKSM_WARN})
 add_test(NAME infini_tail COMMAND test_infini_tail ${CMAKE_CURRENT_BINARY_DIR}/test_infini_tail.art)
+
+add_executable(test_stream tests/test_stream.c)
+target_link_libraries(test_stream PRIVATE xksm m)
+target_include_directories(test_stream PRIVATE src/core src/artichoke)
+target_compile_options(test_stream PRIVATE ${XKSM_WARN})
+add_test(NAME stream COMMAND test_stream ${CMAKE_CURRENT_BINARY_DIR}/test_stream.art)

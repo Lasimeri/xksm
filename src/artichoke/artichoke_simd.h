@@ -37,6 +37,13 @@ float art_dot_f16_f32_scalar(const uint16_t *row_f16, const float *q_f32, size_t
 float art_dot_f16_f32_sse3(const uint16_t *row_f16, const float *q_f32, size_t dim);
 float art_dot_f16_f32_sse3_f16c(const uint16_t *row_f16, const float *q_f32, size_t dim);
 float art_dot_f16_f32_avx2_fma_f16c(const uint16_t *row_f16, const float *q_f32, size_t dim);
+
+/* Per-token context step: returns dot(v, ctx) and updates ctx = decay * ctx + v (fused). */
+float art_ctx_step_f16(const uint16_t *v_f16, float *ctx, size_t dim, float decay);
+float art_ctx_step_f16_scalar(const uint16_t *v_f16, float *ctx, size_t dim, float decay);
+float art_ctx_step_f16_sse3(const uint16_t *v_f16, float *ctx, size_t dim, float decay);
+float art_ctx_step_f16_sse3_f16c(const uint16_t *v_f16, float *ctx, size_t dim, float decay);
+float art_ctx_step_f16_avx2_fma_f16c(const uint16_t *v_f16, float *ctx, size_t dim, float decay);
 #endif
 
 /* Batch-score 4 consecutive F16 rows (stride_u16 elements apart) against one F32 query

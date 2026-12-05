@@ -631,6 +631,53 @@ xksm_status xksm_ngram_recall(xksm *db, const char *text, const xksm_ngram_opts 
                               xksm_ngram_result *out);
 void xksm_ngram_free(xksm_ngram_result *r);
 
+/* ---- Real-time per-token augmentation of streamed (generated) text --------------------------
+ * Feed generated text as it streams, in any chunking. A token is committed once a separator
+ * follows it (the unstable trailing span is held until then), so any split of the same text
+ * yields identical records. Each committed token gets: exact multi-order n-gram matches over
+ * infini.idx + the live tail tier (bi/tri/quad occurrences, longest k-gram, memory ids), and
+ * its F16 word vector folded into a running context vector by the fused SIMD context step
+ * (AVX2+FMA3+F16C / SSE3+F16C / SSE3 / scalar), giving its cosine to the context and each
+ * matched memory's cosine to the context. Matched memories accumulate as pending evidence for
+ * the next request boundary; nothing is sent to a model from here. */
+#define XKSM_TOKEN_TEXT 48
+#define XKSM_TOKEN_MEMS 4
+
+typedef struct xksm_token_aug {
+    uint64_t pos;                        /* committed token index in this stream */
+    uint32_t tok_id;                     /* art_infini_tok_id of the token */
+    uint32_t text_len;
+    char text[XKSM_TOKEN_TEXT];          /* lowercase token text, NUL-terminated, truncated */
+    uint32_t matched_len;                /* longest k-gram ending here (0 = none, else 2..32) */
+    uint32_t occurrences;                /* corpus occurrences of that k-gram */
+    uint32_t bi_occ, tri_occ, quad_occ;  /* exact occurrences of the 2/3/4-gram ending here */
+    uint32_t tail_len;                   /* longest match inside the live tail tier */
+    uint32_t n_mems;
+    int64_t mem_ids[XKSM_TOKEN_MEMS];    /* memories holding the longest k-gram */
+    float mem_cos[XKSM_TOKEN_MEMS];      /* cosine of each memory vector to the context */
+    float ctx_cos;                       /* cosine of the token vector to the prior context */
+    uint32_t has_vec;                    /* 1 if the token is in vocab.f16 */
+    uint64_t lookup_ns;                  /* wall time spent on this token */
+} xksm_token_aug;
+
+typedef struct xksm_stream_stats {
+    uint64_t bytes, tokens, matched, with_vec, evidence;
+    uint64_t ns_total, ns_max;
+    const char *simd;                    /* kernel tier in use */
+} xksm_stream_stats;
+
+typedef struct xksm_stream xksm_stream;
+typedef void (*xksm_token_cb)(void *ctx, const xksm_token_aug *tok);
+
+xksm_status xksm_stream_open(xksm *db, xksm_stream **out);
+xksm_status xksm_stream_feed(xksm_stream *s, const char *bytes, size_t n, xksm_token_cb cb,
+                             void *ctx);
+xksm_status xksm_stream_finish(xksm_stream *s, xksm_token_cb cb, void *ctx);
+/* pending evidence: distinct memory ids matched so far, strongest first (count returned) */
+size_t xksm_stream_evidence(const xksm_stream *s, int64_t *ids, size_t cap);
+void xksm_stream_get_stats(const xksm_stream *s, xksm_stream_stats *out);
+void xksm_stream_close(xksm_stream *s);
+
 /* ---- Tier-1 RAM record cache ------------------------------------------------------
  * Holds a percentage of the store's records, capacity = ceil(records * percent / 100),
  * percent 5..50 (default 25); filled on read, CLOCK eviction, evicted on delete. */

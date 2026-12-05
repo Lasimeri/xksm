@@ -544,3 +544,112 @@ int32_t art_dot_q4_128_raw(const uint8_t row[64], const int8_t qe[64], const int
     }
     return 2 * acc - q_bias;
 }
+
+/* ---- per-token context step: one fused pass per generated token -------------------------
+ * v = F16 token vector (dim), ctx = running F32 context vector (dim). Returns dot(v, ctx)
+ * against the context BEFORE this token, then updates ctx = decay * ctx + v in place.
+ * One load of v and one load/store of ctx per element instead of a dot pass plus an axpy
+ * pass. Tiers mirror art_dot_f16_f32; each is parity-tested against the scalar one. */
+
+float art_ctx_step_f16_scalar(const uint16_t *v_f16, float *ctx, size_t dim, float decay)
+{
+    float sum = 0.0f;
+    for (size_t i = 0; i < dim; ++i) {
+        float v = art_f16_to_f32_scalar(v_f16[i]);
+        sum += v * ctx[i];
+        ctx[i] = decay * ctx[i] + v;
+    }
+    return sum;
+}
+
+__attribute__((target("sse3")))
+float art_ctx_step_f16_sse3(const uint16_t *v_f16, float *ctx, size_t dim, float decay)
+{
+    __m128 acc = _mm_setzero_ps();
+    __m128 dk = _mm_set1_ps(decay);
+    size_t i = 0;
+    for (; i + 4 <= dim; i += 4) {
+        __m128 v = _mm_set_ps(art_f16_to_f32_scalar(v_f16[i + 3]),
+                              art_f16_to_f32_scalar(v_f16[i + 2]),
+                              art_f16_to_f32_scalar(v_f16[i + 1]),
+                              art_f16_to_f32_scalar(v_f16[i + 0]));
+        __m128 c = _mm_loadu_ps(ctx + i);
+        acc = _mm_add_ps(acc, _mm_mul_ps(v, c));
+        _mm_storeu_ps(ctx + i, _mm_add_ps(_mm_mul_ps(dk, c), v));
+    }
+    acc = _mm_hadd_ps(acc, acc);
+    acc = _mm_hadd_ps(acc, acc);
+    float sum = _mm_cvtss_f32(acc);
+    for (; i < dim; ++i) {
+        float v = art_f16_to_f32_scalar(v_f16[i]);
+        sum += v * ctx[i];
+        ctx[i] = decay * ctx[i] + v;
+    }
+    return sum;
+}
+
+__attribute__((target("sse3,f16c")))
+float art_ctx_step_f16_sse3_f16c(const uint16_t *v_f16, float *ctx, size_t dim, float decay)
+{
+    __m128 acc = _mm_setzero_ps();
+    __m128 dk = _mm_set1_ps(decay);
+    size_t i = 0;
+    for (; i + 4 <= dim; i += 4) {
+        __m128 v = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)(const void *)(v_f16 + i)));
+        __m128 c = _mm_loadu_ps(ctx + i);
+        acc = _mm_add_ps(acc, _mm_mul_ps(v, c));
+        _mm_storeu_ps(ctx + i, _mm_add_ps(_mm_mul_ps(dk, c), v));
+    }
+    acc = _mm_hadd_ps(acc, acc);
+    acc = _mm_hadd_ps(acc, acc);
+    float sum = _mm_cvtss_f32(acc);
+    for (; i < dim; ++i) {
+        float v = art_f16_to_f32_scalar(v_f16[i]);
+        sum += v * ctx[i];
+        ctx[i] = decay * ctx[i] + v;
+    }
+    return sum;
+}
+
+__attribute__((target("avx2,fma,f16c")))
+float art_ctx_step_f16_avx2_fma_f16c(const uint16_t *v_f16, float *ctx, size_t dim, float decay)
+{
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 dk = _mm256_set1_ps(decay);
+    size_t i = 0;
+    for (; i + 16 <= dim; i += 16) { /* 2x unrolled: two independent FMA chains */
+        __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(const void *)(v_f16 + i)));
+        __m256 v1 =
+            _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(const void *)(v_f16 + i + 8)));
+        __m256 c0 = _mm256_loadu_ps(ctx + i), c1 = _mm256_loadu_ps(ctx + i + 8);
+        acc0 = _mm256_fmadd_ps(v0, c0, acc0);
+        acc1 = _mm256_fmadd_ps(v1, c1, acc1);
+        _mm256_storeu_ps(ctx + i, _mm256_fmadd_ps(dk, c0, v0));
+        _mm256_storeu_ps(ctx + i + 8, _mm256_fmadd_ps(dk, c1, v1));
+    }
+    __m256 acc = _mm256_add_ps(acc0, acc1);
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    float sum = _mm_cvtss_f32(s);
+    for (; i < dim; ++i) {
+        float v = art_f16_to_f32_scalar(v_f16[i]);
+        sum += v * ctx[i];
+        ctx[i] = decay * ctx[i] + v;
+    }
+    return sum;
+}
+
+float art_ctx_step_f16(const uint16_t *v_f16, float *ctx, size_t dim, float decay)
+{
+    switch (art_simd_detect()) {
+    case ART_SIMD_AVX2_FMA_F16C:
+        return art_ctx_step_f16_avx2_fma_f16c(v_f16, ctx, dim, decay);
+    case ART_SIMD_SSE3_F16C:
+        return art_ctx_step_f16_sse3_f16c(v_f16, ctx, dim, decay);
+    case ART_SIMD_SSE3:
+        return art_ctx_step_f16_sse3(v_f16, ctx, dim, decay);
+    default:
+        return art_ctx_step_f16_scalar(v_f16, ctx, dim, decay);
+    }
+}

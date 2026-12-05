@@ -3826,6 +3826,44 @@ int art_vocab_lookup(art_db *db, const char *word, uint32_t *id_out, uint64_t *c
     return found;
 }
 
+/* Copy a word's stored F16 vector (dim halves, no F32 round trip) under the read lock, so a
+ * concurrent remap by another process's rebuild cannot leave the caller a dangling pointer.
+ * Returns 1 if the word is in vocab.f16 and dim matches. */
+int art_vocab_lookup_f16(art_db *db, const char *word, size_t wl, uint16_t *vec_out, size_t dim)
+{
+    if (!db || !word || !vec_out)
+        return 0;
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    const art_vocab_hdr *h = vocab_hdr_locked(db);
+    int found = 0;
+    if (h && dim == h->dim) {
+        const uint8_t *base = (const uint8_t *)db->vocab.ptr;
+        const char *warena = (const char *)(base + h->words_off);
+        const art_vocab_entry *ent = (const art_vocab_entry *)(base + h->entries_off);
+        const uint32_t *ht = (const uint32_t *)(base + h->hash_off);
+        uint64_t mask = h->hash_cap - 1ull;
+        for (uint64_t idx = fnv64(word, wl) & mask; ht[idx] != 0; idx = (idx + 1ull) & mask) {
+            uint32_t id = ht[idx] - 1u;
+            if (id < h->nwords && ent[id].word_len == wl &&
+                memcmp(warena + ent[id].word_off, word, wl) == 0) {
+                memcpy(vec_out,
+                       (const uint16_t *)(base + h->vecs_off) +
+                           (uint64_t)id * (uint64_t)h->stride_u16,
+                       dim * sizeof(uint16_t));
+                found = 1;
+                break;
+            }
+        }
+    }
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return found;
+}
+
 int art_vocab_get_by_id(art_db *db, uint32_t id, const char **word_out, uint64_t *count_out,
                         float *vec_out, size_t dim)
 {

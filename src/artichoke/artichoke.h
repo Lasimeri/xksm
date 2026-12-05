@@ -219,6 +219,7 @@ int art_vocab_lookup(art_db *db, const char *word, uint32_t *id_out, uint64_t *c
                      float *vec_out, size_t dim);
 int art_vocab_get_by_id(art_db *db, uint32_t id, const char **word_out, uint64_t *count_out,
                         float *vec_out, size_t dim);
+int art_vocab_lookup_f16(art_db *db, const char *word, size_t wl, uint16_t *vec_out, size_t dim);
 size_t art_vocab_size(art_db *db);
 size_t art_vocab_built_memories(art_db *db);
 size_t art_vocab_dim(art_db *db);
