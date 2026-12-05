@@ -1257,6 +1257,23 @@ static void ptok_add(ptok_acc *a, const ptok_hit *in)
         a->h[a->n++] = *in;
 }
 
+/* Quality gates (read once per process): a match must span >= XKSM_PTOK_MIN_K tokens (default 3)
+ * and occur <= XKSM_PTOK_MAX_OCC times in the corpus (default 8). Generic boilerplate n-grams
+ * ("success true message", "stored at 2026 12") occur in hundreds of memories and are dropped. */
+static void ptok_limits(uint32_t *min_k, uint32_t *max_occ)
+{
+    static uint32_t mk, mo;
+    static int init;
+    if (!init) {
+        size_t k = env_size("XKSM_PTOK_MIN_K", 3), o = env_size("XKSM_PTOK_MAX_OCC", 8);
+        mk = (uint32_t)(k < 2 ? 2 : k > 1000000 ? 1000000 : k);
+        mo = (uint32_t)(o < 1 ? 1 : o > 0xFFFFFFFFu ? 0xFFFFFFFFu : o);
+        init = 1;
+    }
+    *min_k = mk;
+    *max_occ = mo;
+}
+
 static void ptok_cb(void *ctx, const xksm_token_aug *t)
 {
     ptok_acc *a = ctx;
@@ -1266,7 +1283,9 @@ static void ptok_cb(void *ctx, const xksm_token_aug *t)
         a->ring_n--;
     }
     memcpy(a->ring[a->ring_n++], t->text, XKSM_TOKEN_TEXT);
-    if (t->matched_len < 2u || t->n_mems == 0)
+    uint32_t min_k, max_occ;
+    ptok_limits(&min_k, &max_occ);
+    if (t->matched_len < min_k || t->n_mems == 0 || t->occurrences > max_occ)
         return;
     a->matched++;
     ptok_hit ph = {0};
@@ -1392,6 +1411,8 @@ static size_t ptok_format(const hctx *h, ptok_acc *a, const char *sid, size_t bu
         return 0;
     qsort(a->h, a->n, sizeof a->h[0], ptok_rank);
     buf blk = {0};
+    uint64_t seen_h[PTOK_MAX]; /* FNV-1a 64 of each shown cleaned body: identical text once */
+    size_t n_seen = 0;
     size_t shown = 0, room = budget - (sizeof open - 1u) - (sizeof close - 1u);
     for (size_t i = 0; i < a->n; ++i) {
         xksm_memory m;
@@ -1424,7 +1445,15 @@ static size_t ptok_format(const hctx *h, ptok_acc *a, const char *sid, size_t bu
                           msid[0] ? msid : "-");
         size_t hn = clamp_sn(hl, sizeof head);
         size_t need = hn + clean.n + 1u;
-        if (clean.n && blk.n + need <= room) { /* complete memory or nothing */
+        uint64_t ch = 14695981039346656037ull;
+        for (size_t j = 0; j < clean.n; ++j)
+            ch = (ch ^ (uint8_t)clean.p[j]) * 1099511628211ull;
+        int dup = 0;
+        for (size_t j = 0; j < n_seen; ++j)
+            dup |= seen_h[j] == ch;
+        if (clean.n && !dup && blk.n + need <= room) { /* complete memory or nothing */
+            if (n_seen < PTOK_MAX)
+                seen_h[n_seen++] = ch;
             bput(&blk, head, hn);
             bput(&blk, clean.p, clean.n);
             bput(&blk, "\n", 1);

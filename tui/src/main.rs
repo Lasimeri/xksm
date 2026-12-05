@@ -2530,6 +2530,10 @@ fn draw_memories(scr: &mut Screen, a: &mut App, area: Rect) {
     list(scr, right.inner(), &rows_items(&a.mems), &mut a.mem_state, a.mems_focus);
 }
 
+fn ptok_env(k: &str, d: u64) -> u64 {
+    std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(d)
+}
+
 fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
     let top_h = 13u16.min(area.h.saturating_sub(8));
     let (top_area, bot_area) = area.split_v(top_h);
@@ -2824,23 +2828,31 @@ fn draw_engine(scr: &mut Screen, a: &mut App, area: Rect) {
         (
             "Infini-Gram   ",
             format!(
-                "{} | {} toks / {} docs | q:{} max_k:{}",
+                "{} | {} toks / {} docs | q:{} max_k:{} | tail {}d/{}t b{}@{}us h{}",
                 fmt_mib(tm.infini_bytes),
                 fmt_count(tm.infini_tokens_indexed),
                 tm.infini_docs_indexed,
                 fmt_count(tm.infini_queries_total),
-                tm.infini_max_match_len
+                tm.infini_max_match_len,
+                tm.infini_tail_docs,
+                fmt_count(tm.infini_tail_tokens),
+                tm.infini_tail_builds,
+                tm.infini_tail_build_us,
+                fmt_count(tm.infini_tail_hits)
             ),
             Style::fg(CYAN),
         ),
         (
             "Per-Tok Embed ",
             format!(
-                "INJ:{}  REC:{}  | in:{}  gen:{}",
+                "INJ:{}  REC:{}  | in:{}  gen:{} | gate k>={} occ<={} dedup",
                 fmt_count(tm.pteca_per_tok_embeds_injected),
                 fmt_count(tm.pteca_per_tok_embeds_recalled),
                 fmt_count(tm.pteca_tokens_ingested),
-                fmt_count(tm.pteca_tokens_generated)
+                fmt_count(tm.pteca_tokens_generated),
+                // mirrors cli/harness.c ptok_limits(): XKSM_PTOK_MIN_K / XKSM_PTOK_MAX_OCC, same clamps
+                ptok_env("XKSM_PTOK_MIN_K", 3).clamp(2, 1_000_000),
+                ptok_env("XKSM_PTOK_MAX_OCC", 8).clamp(1, u32::MAX as u64)
             ),
             Style::fg(MAGENTA),
         ),
