@@ -1,9 +1,8 @@
 # XKS-Memory
 
-Offline, local, long-term memory for AI coding agents and language models. Every turn of an
-agent session is stored on your machine with its exact timestamp and embedded on the host CPU
-without a neural network. Related earlier turns are recalled into every agentic turn. Nothing
-leaves your machine unless you explicitly run a private, post-quantum encrypted backup.
+Local-first long-term memory for AI coding agents and language models. XKS-Memory stores
+session turns and documents, builds lexical and semantic indexes on the host, and can inject
+retrieved context through agent hooks or MCP. GitHub backup and sync are explicit operations.
 
 - **Artichoke Zero-SQLite Engine (`v0.6.0`):** Pure C17 library `libxksm` (`include/xksm.h`)
   backed by **Artichoke**, a custom on-disk vectorized semantic database (`agents.art/`) with
@@ -41,15 +40,15 @@ leaves your machine unless you explicitly run a private, post-quantum encrypted 
   archive snapshots (`ARTARC01` + `SHA3-512` trailer), with zero-password GitHub private key
   escrow (`<owner>/<repo>-keys`), bi-directional `xksm sync`, encrypted disk exports, and
   automated backup scheduling.
-- **Zero-Data-Loss Plain-Text `.md` Source of Truth & Login Rebuild Service:** Every logged turn
+- **Plain-Text `.md` Mirrors & Login Rebuild Service:** Every logged turn
   and standalone note is persisted atomically (`temp + fsync + rename`) as plain-text `.md` inside
   `~/XKS-memories` and actively synced with Host RAM and Artichoke (`xksm sync-md` / `xksm login-build`).
-  `tools/install.sh` installs and enables `systemd --user xksm-login-build.service` (`WantedBy=default.target`)
-  so every login after a restart or crash verifies/rebuilds the DB from `.md` and warms RAM + L3.
-- **Agents (Every-Turn Dynamic Pre-Call Recall):** Claude Code plugin (hooks + MCP), Antigravity
+  `tools/install.sh` installs and attempts to enable `systemd --user xksm-login-build.service` (`WantedBy=default.target`)
+  to run the login build when the user service is enabled.
+- **Agents (Hook-Based Pre-Call Recall):** Claude Code plugin (hooks + MCP), Antigravity
   CLI (`agy`) native plugin (`PreInvocation` + MCP + skill), `omp` extension (`before_agent_start` +
   error-inclusive `tool_result` + every-turn `context` `PreTurn` + MCP), Codex CLI hooks + MCP,
-  Cursor 3.30+ hooks, and generic CLI commands for any other harness. Every turn reads both current
+  Cursor 3.30+ hooks, and generic CLI commands for any other harness. Supported hooks read current
   input and recent conversation context, strips nested wrappers, cuts at coherent boundaries, and
   returns a dynamically sized `<xks-memory-reference>` block before model execution.
 - **Interfaces (Pure x86_64):** `xksm` CLI, standalone `artichoke` SQLite->Artichoke migration &
@@ -64,6 +63,23 @@ leaves your machine unless you explicitly run a private, post-quantum encrypted 
     local/GitHub `-keys` escrow restore, merge, and `.md` sync.
   - **Tab 9 `Hooks`**: live cross-process Hook Injection Monitor inspecting every hook's exact
     injected context payload across all harnesses.
+
+## Structured n-gram recall
+
+The current development tree adds word bigram, trigram, and quadgram F16 tables
+(`mgrams.f16`) and an Infini-Gram suffix index (`infini.idx`). The CLI exposes structured
+retrieval with `ngram-recall --mode bt` (bigrams and trigrams) or `--mode full` (also
+quadgrams and Infini-Grams); the MCP recall tool accepts `ngram_bt` and `ngram_full`.
+
+```sh
+xksm ngram-recall --mode bt persistent memory retrieval
+xksm ngram-recall --mode full persistent memory retrieval
+```
+
+Hook integration adds retrieved text to supported harness context at lifecycle boundaries.
+It does not modify model weights or the provider KV cache, and it does not establish that
+context is injected into every generated model token. The development plan and remaining
+work are in [docs/PTECA_NGRAM_PLAN.md](docs/PTECA_NGRAM_PLAN.md).
 
 ## Quickstart (3 steps)
 
@@ -122,10 +138,10 @@ tools/install.sh --uninstall
 
 | Area | What it does |
 |---|---|
-| Artichoke storage | Zero-SQLite MVCC directory database (`agents.art/`): `super.0`/`super.1` 4 KiB SHA3-512 ping-pong superblocks, `meta_hot.idx` (64 B cache-line records), `meta_ext.idx` (16 B source ranges), `hashes.idx` (96 B `SHA-256 \|\| SHA3-512`), `vectors.f16` (canonical 64 B aligned F16), `vectors.q4` + `vectors.q4n` (64+4 B orthogonal-rotated Q4), `vectors.bin` (16 B 1-bit codes), `vocab.f16` (unigrams + 32,768 word bigrams), `ngrams.f16` (32,768 F16 char `3..5`-gram buckets, RAM or Disk), `text.slab` (physical zero-overwrite delete), `lex.inv` (native Okapi BM25), `lineage.idx` (Phase 7 temporal validity), `telemetry.bin` (cross-process atomic telemetry + 64-event hook injection ring), `sources.{idx,slab}`, `source_meta.slab`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`. |
+| Artichoke storage | Zero-SQLite MVCC directory database (`agents.art/`): `super.0`/`super.1` 4 KiB SHA3-512 ping-pong superblocks, `meta_hot.idx` (64 B cache-line records), `meta_ext.idx` (16 B source ranges), `hashes.idx` (96 B `SHA-256 \|\| SHA3-512`), `vectors.f16` (canonical 64 B aligned F16), `vectors.q4` + `vectors.q4n` (64+4 B orthogonal-rotated Q4), `vectors.bin` (16 B 1-bit codes), `vocab.f16` (unigrams and word bigrams), `ngrams.f16` (dynamic F16 char `3..5`-gram buckets, RAM or Disk), `text.slab` (physical zero-overwrite delete), `lex.inv` (native Okapi BM25), `lineage.idx` (Phase 7 temporal validity), `telemetry.bin` (cross-process atomic telemetry + 64-event hook injection ring), `sources.{idx,slab}`, `source_meta.slab`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`. |
 | Memory hierarchy | Strict **`8 MiB` L3 hot vector buffer** (`l3_buffer_mb = 8`, `123,361` hot Q4+Q4n slots with `_MM_HINT_T0`; cold overflow streamed with `_MM_HINT_NTA` to prevent L3 eviction), **`256 MiB` host RAM buffer** (`cache_mb = 256` for CLOCK record cache + optional pinned F16 n-grams), and **unlimited on-disk storage** (`XKSM_MAX_SOURCE = 0`, `XKSM_MAX_TEXT = 0`). |
 | Adaptive SIMD & Q4 KV | Runtime CPUID (`avx2+fma+f16c` -> `sse3+f16c` -> `sse3` -> `scalar`). Uses **F16 direct** where F16 outperforms Q4 (`< 8,192` slots, non-AVX2, `dim != 128`, `limit > 512`, `XKSM_FORCE_F16`); **RWHT Q4 (`vpmaddubsw`) -> exact F16 rescore** on `8k..500k` slots (`0.315 ms` 8T on `133.8k` slots, `1.90x` speedup, `Recall@10 = 1.0000`, max diff `1.19e-07`); **3-stage Binary (`popcntll`) -> Q4 -> exact F16** above `500k` slots. |
-| Real F16 N-Grams | Word bigrams (`w1\x1fw2`, up to `32,768`) trained natively in PPMI + rSVD inside `vocab.f16`, plus FastText-style character `3..5`-grams (`ngrams.f16`, 6-epoch SGD against real rSVD word vectors). Always **IEEE-754 F16** (never Q4), configurable `ngram_residency = ram \| disk`, actively enhancing both in-vocab content words (`0.85` vocab + `0.15` F16 subword) and OOV compounds. |
+| Real F16 N-Grams | Word bigrams (`w1\x1fw2`, dynamic capacity) trained natively in PPMI + rSVD inside `vocab.f16`, plus FastText-style character `3..5`-grams (`ngrams.f16`, 6-epoch SGD against real rSVD word vectors). Always **IEEE-754 F16** (never Q4), configurable `ngram_residency = ram \| disk`, actively enhancing both in-vocab content words (`0.85` vocab + `0.15` F16 subword) and OOV compounds. |
 | Native Okapi BM25 | On-disk `lex.inv` inverted index (`unicode61`+`_` tokenizer, lexicographically sorted dictionary, delta-varint `(slot, tf)` postings, binary-searched `term*` prefix expansion, O(1) live delta tail, `MATCH_ANY`/`MATCH_ALL`/`MATCH_RAW` with `AND`/`OR`/`NOT`/phrases/parens, 16-token `[bracket]` snippets). `5.7x` faster than SQLite FTS5 (`1.022 ms` vs `5.842 ms`). |
 | Lifecycle & Scheduler | Phase 7 temporal validity (`--as-of`, `supersede`, `lineage`, `state`, `consolidate`) and Phase 12 7-stage EWMA cost scheduler (`xksm sched --calibrate`, branchless code-ident port skip, `budget_us`, `Stop`-hook `lex.inv` auto-rebuild). |
 | Post-quantum backup & sync | Pure C17 `ML-KEM-1024` (FIPS 203) + `ChaCha20-Poly1305` (RFC 8439, AVX2) + `SHA3-512` (`XKSMENC3`) wrapping single-file `.art` snapshots (`ARTARC01` + `SHA3-512` trailer). Supports `xksm backup`, `xksm restore`, `xksm sync`, `xksm merge`, `xksm export --format jsonl\|md\|tree\|db --encrypt`, zero-password GitHub private `-keys` escrow, and `--schedule hourly\|daily\|weekly\|off`. |
@@ -205,7 +221,7 @@ What gets installed:
 
 | Path | Contents |
 |---|---|
-| `$PREFIX/bin/xksm`, `$PREFIX/bin/xksm-tui` | Zero-SQLite CLI and 8-tab terminal interface |
+| `$PREFIX/bin/xksm`, `$PREFIX/bin/xksm-tui` | Zero-SQLite CLI and 9-tab terminal interface |
 | `$PREFIX/bin/artichoke` | Optional standalone SQLite->Artichoke migration, parity, inspect, and benchmark CLI |
 | `$PREFIX/share/xks-memory/claude-code/` | Claude Code marketplace + plugin |
 | `$PREFIX/share/xks-memory/agy/`, `~/.gemini/config/plugins/xks-memory/` | AGY native plugin (hooks, MCP wrapper, skill) |
