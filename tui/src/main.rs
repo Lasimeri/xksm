@@ -3545,7 +3545,7 @@ fn draw_harnesses(scr: &mut Screen, a: &mut App, area: Rect) {
             Style::fg(CYAN),
         ),
         (
-            "Each harness runs PreInvocation/UserPromptSubmit/PostToolUse hooks + stdio MCP with isolated namespaces.".into(),
+            "Recall hooks include PreInvocation, UserPromptSubmit, PreToolUse and PostToolUse; events vary by harness.".into(),
             Style::fg(GRAY),
         ),
         (
