@@ -87,3 +87,26 @@ Priority order (user decision 2026-12-05 11:25): X.5 first, then X.1, X.2, X.3, 
 
 Decode-time injection: no standard client hook mutates active decoding, so model-visible feedback
 stays at request boundaries unless a provider exposes decode-time control.
+
+## Per-token n-gram memory injection (user direction 2026-12-05 11:35; supersedes X.5b)
+
+Per-token heuristics only: the same `[a-z0-9_]` word tokens and 2/3/4/dynamic-k n-grams for every
+harness and provider; no provider- or model-specific tokenizers.
+
+- [ ] T.1 `ptok_block` in `cli/harness.c`: run the stream (`xksm_stream_*`) over the turn's own
+      text; for every token whose n-gram (k >= 2) matches stored memories, inject the COMPLETE
+      memory, labelled with the matching n-gram, k, occurrences, token position, memory id,
+      time and namespace. A memory that does not fit the remaining hook budget is skipped,
+      never cut. Current session excluded; each memory once per block.
+- [ ] T.2 Generation side: `Stop` (Claude Code `last_assistant_message`), `PostGen` (omp),
+      Codex/agy turn ends run the stream over generated text and store the matched memory ids as
+      pending evidence (`<harness>:ptok_pending:<session>`).
+- [ ] T.3 Pre-hooks (prompt, pre-tool, post-tool, PreTurn) emit the pending evidence plus the
+      turn's own matches as one appended block after the regular recall block; pending cleared
+      once injected. Append-only: earlier blocks never change.
+- [ ] T.4 `xksm stream [--harness H] [--session S]`: stdin -> one JSON line per token (monitoring,
+      dti-v).
+- [ ] T.5 Tests (cli_harness.sh): complete-memory injection, n-gram labels, budget skip without
+      truncation, pending carry-over from Stop to the next prompt; full ctest, ASan, TSan.
+- [ ] T.6 Install, measure hook latency, tell the dti-v session the install time (cachewatch on
+      Claude Code transcripts from then on).

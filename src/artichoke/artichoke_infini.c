@@ -771,6 +771,13 @@ int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
     }
     if (tail_ix >= 0)
         out->tail_len = depth[tail_ix];
+    {
+        uint64_t uni = 0; /* order 1: exact unigram occurrences over both tiers */
+        for (uint32_t v = 0; v < nv; ++v)
+            if (depth[v] >= 1u)
+                uni += hi_k[v][0] - lo_k[v][0];
+        out->uni_occ = sat32(uni);
+    }
 
     /* Fixed orders 2, 3, 4: exact occurrences summed over both tiers, up to 16 memory ids */
     uint32_t *occ_out[3] = {&out->bi_occ, &out->tri_occ, &out->quad_occ};
@@ -812,4 +819,124 @@ int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
     if (need_lock)
         pthread_rwlock_unlock(&db->rwlock);
     return out->matched_len >= 2u;
+}
+
+/* ---- infini-gram language model (Liu et al. 2024, "Infini-gram", arXiv:2401.17377) ------
+ * Documents are stored reversed, so a context read leftwards from toks[pos-1] is a forward
+ * prefix of suffixes in the array, and the token that FOLLOWS the context in forward order sits
+ * one position before the suffix start (tok[sa[m] - 1]; a 0 there is the previous document's
+ * sentinel, i.e. the context ends its document). */
+
+typedef struct lm_next {
+    uint32_t tok;
+    uint64_t cnt;
+} lm_next;
+
+/* count continuations of [lo, hi) into a small open table (up to 256 distinct tokens) */
+static void lm_scan_next(const infini_view *v, uint64_t lo, uint64_t hi, lm_next *tab,
+                         uint32_t *n_tab)
+{
+    for (uint64_t m = lo; m < hi; ++m) {
+        uint32_t p = v->sa[m];
+        if (p == 0)
+            continue;
+        uint32_t t = v->tok[p - 1u];
+        if (t == 0u)
+            continue;
+        uint32_t i = 0;
+        while (i < *n_tab && tab[i].tok != t)
+            ++i;
+        if (i < *n_tab)
+            tab[i].cnt++;
+        else if (*n_tab < 256u)
+            tab[(*n_tab)++] = (lm_next){t, 1ull};
+    }
+}
+
+int art_infini_lm_at(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
+                     art_infini_lm *out)
+{
+    if (!db || !tok_ids || !out || pos >= ntoks)
+        return 0;
+    memset(out, 0, sizeof *out);
+    int need_lock = !art__owns_txn(db);
+    if (need_lock) {
+        (void)art_refresh(db);
+        pthread_rwlock_rdlock(&db->rwlock);
+    }
+    pthread_mutex_lock(&db->infini_tail_mu);
+    infini_view views[2];
+    uint32_t nv = 0;
+    const art_infini_hdr *h = infini_hdr_locked(db);
+    const struct art_infini_tail *t = tail_locked(db, h);
+    if (t)
+        views[nv++] = (infini_view){t->c.tok, t->sa, t->c.doc_starts, t->c.doc_ids, t->c.doc_ts,
+                                    (uint64_t)t->c.tok_n, (uint64_t)t->c.doc_n};
+    if (h) {
+        const uint8_t *base = (const uint8_t *)db->infini.ptr;
+        views[nv++] = (infini_view){(const uint32_t *)(base + h->tok_off),
+                                    (const uint32_t *)(base + h->sa_off),
+                                    (const uint32_t *)(base + h->doc_starts_off),
+                                    (const int64_t *)(base + h->doc_ids_off),
+                                    (const int64_t *)(base + h->doc_ts_off), h->n_tokens,
+                                    h->n_docs};
+    }
+    uint64_t corpus = 0; /* |D|: tokens without document sentinels */
+    for (uint32_t v = 0; v < nv; ++v)
+        corpus += views[v].n_tok - views[v].n_docs;
+
+    /* 1. longest context suffix (ending at pos - 1) with a non-zero count */
+    uint64_t clo[2][ART_INFINI_MAX_LEN], chi[2][ART_INFINI_MAX_LEN];
+    uint32_t cdep[2] = {0u, 0u}, L = 0;
+    if (pos > 0)
+        for (uint32_t v = 0; v < nv; ++v) {
+            cdep[v] = view_walk(&views[v], tok_ids, pos - 1u, ART_INFINI_MAX_LEN - 1u, clo[v],
+                                chi[v]);
+            if (cdep[v] > L)
+                L = cdep[v];
+        }
+    out->eff_n = L + 1u;
+
+    /* 2. the context + next token, read leftwards from pos: L + 1 tokens */
+    uint64_t flo[2][ART_INFINI_MAX_LEN], fhi[2][ART_INFINI_MAX_LEN];
+    for (uint32_t v = 0; v < nv; ++v) {
+        uint32_t d = view_walk(&views[v], tok_ids, pos, L + 1u, flo[v], fhi[v]);
+        if (d >= L + 1u)
+            out->cnt_next += fhi[v][L] - flo[v][L];
+    }
+    if (L == 0) {
+        out->cnt_ctx = corpus;
+    } else {
+        for (uint32_t v = 0; v < nv; ++v)
+            if (cdep[v] >= L)
+                out->cnt_ctx += chi[v][L - 1u] - clo[v][L - 1u];
+    }
+    out->prob = out->cnt_ctx ? (double)out->cnt_next / (double)out->cnt_ctx : 0.0;
+
+    /* 3. next-token distribution of the context (skipped for intervals over 65,536 suffixes,
+     *    e.g. the empty context, where it is the unigram distribution) */
+    if (L >= 1u && out->cnt_ctx <= 65536u) {
+        lm_next tab[256];
+        uint32_t n_tab = 0;
+        for (uint32_t v = 0; v < nv; ++v)
+            if (cdep[v] >= L)
+                lm_scan_next(&views[v], clo[v][L - 1u], chi[v][L - 1u], tab, &n_tab);
+        for (uint32_t k = 0; k < ART_INFINI_NEXT && k < n_tab; ++k) {
+            uint32_t best = k;
+            for (uint32_t j = k + 1u; j < n_tab; ++j)
+                if (tab[j].cnt > tab[best].cnt ||
+                    (tab[j].cnt == tab[best].cnt && tab[j].tok < tab[best].tok))
+                    best = j;
+            lm_next tmp = tab[k];
+            tab[k] = tab[best];
+            tab[best] = tmp;
+            out->next_tok[k] = tab[k].tok;
+            out->next_cnt[k] = tab[k].cnt;
+            out->n_next = k + 1u;
+        }
+    }
+    pthread_mutex_unlock(&db->infini_tail_mu);
+    if (need_lock)
+        pthread_rwlock_unlock(&db->rwlock);
+    return nv > 0;
 }

@@ -497,5 +497,24 @@ for pre_h in claude-code codex; do
     check "$pre_h PreToolUse context" 1 "$(printf '%s' "$pre_out" | grep -c '"hookEventName":"PreToolUse".*additionalContext.*pretoolmarker782')"
 done
 
+
+# Per-token n-gram injection: COMPLETE memories matched by the turn's token n-grams, labelled with
+# the matching n-gram; generated text (Stop) carried to the next prompt; never truncated.
+ptok_fill=$(i=0; while [ $i -lt 60 ]; do printf 'filler%02d ' $i; i=$((i + 1)); done)
+printf 'quartz harbor protocol keeps the ledger frozen across requests %s FULLTAILMARK' "$ptok_fill" |
+    "$X" turn --harness claude-code --session ptok-old --role assistant --cwd /tmp/pt > /dev/null
+pt_out=$(printf '{"session_id":"ptok-new","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | "$X" hook)
+check "per-token n-gram block injected" 1 "$(printf '%s' "$pt_out" | grep -c 'per-token-ngram')"
+check "per-token block carries the complete memory" 1 "$(printf '%s' "$pt_out" | sed 's/.*per-token-ngram//' | grep -c 'FULLTAILMARK')"
+check "per-token block labels the matching n-gram" 1 "$(printf '%s' "$pt_out" | grep -c 'gram \\"[a-z ]*quartz harbor protocol')"
+printf 'amber relay vector handshake completes cleanly FULLGENMARK' |
+    "$X" turn --harness claude-code --session ptok-src --role assistant --cwd /tmp/pt > /dev/null
+printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"the amber relay vector handshake is done"}' | "$X" hook > /dev/null
+pg_out=$(printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"zebra question unrelated"}' | "$X" hook)
+check "generated tokens carried to the next prompt" 1 "$(printf '%s' "$pg_out" | sed 's/.*per-token-ngram//' | grep -c 'FULLGENMARK')"
+pg_out2=$(printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"zebra question unrelated"}' | "$X" hook)
+check "pending evidence is consumed once" 0 "$(printf '%s' "$pg_out2" | grep -c 'FULLGENMARK')"
+pb_out=$(printf '{"session_id":"ptok-new2","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CHARS=400 "$X" hook)
+check "a memory larger than the budget is skipped, never cut" 0 "$(printf '%s' "$pb_out" | grep -c 'per-token-ngram')"
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

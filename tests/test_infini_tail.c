@@ -12,6 +12,7 @@
 #include "internal.h"
 #include "test.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -172,6 +173,41 @@ static size_t check_all(xksm *x, uint32_t (*qs)[QLEN], uint32_t max_order, size_
             }
             tail_pos += h.tail_len >= 2;
             *checks += 2;
+
+            /* unigram (order 1) */
+            CHECK(h.uni_occ == oracle_count(q, pos, 1, 0));
+
+            /* infini-gram LM: effective n, P = cnt(ctx + w) / cnt(ctx), continuations */
+            if (max_order == ART_INFINI_MAX_LEN) {
+                art_infini_lm lm;
+                CHECK(art_infini_lm_at(x->art, q, QLEN, pos, &lm) == 1);
+                size_t L = 0;
+                for (size_t l = 1; l <= ART_INFINI_MAX_LEN - 1u && l <= pos; ++l) {
+                    if (oracle_count(q, pos - 1, l, 0) == 0)
+                        break;
+                    L = l;
+                }
+                uint64_t corpus = 0;
+                for (size_t d = 0; d < ND; ++d)
+                    corpus += D[d].active ? D[d].n : 0;
+                uint64_t want_ctx = L ? oracle_count(q, pos - 1, L, 0) : corpus;
+                uint64_t want_next = oracle_count(q, pos, L + 1, 0);
+                CHECK(lm.eff_n == L + 1);
+                CHECK(lm.cnt_ctx == want_ctx);
+                CHECK(lm.cnt_next == want_next);
+                CHECK(fabs(lm.prob - (want_ctx ? (double)want_next / (double)want_ctx : 0.0)) <
+                      1e-12);
+                uint64_t sum = 0;
+                for (uint32_t i = 0; i < lm.n_next; ++i) {
+                    sum += lm.next_cnt[i];
+                    if (i)
+                        CHECK(lm.next_cnt[i] <= lm.next_cnt[i - 1]);
+                    if (lm.next_tok[i] == q[pos])
+                        CHECK(lm.next_cnt[i] == want_next);
+                }
+                CHECK(sum <= want_ctx);
+                *checks += 6;
+            }
         }
     }
     return tail_pos;

@@ -652,6 +652,9 @@ typedef struct xksm_token_aug {
     uint32_t occurrences;                /* corpus occurrences of that k-gram */
     uint32_t bi_occ, tri_occ, quad_occ;  /* exact occurrences of the 2/3/4-gram ending here */
     uint32_t tail_len;                   /* longest match inside the live tail tier */
+    uint32_t uni_occ;                    /* exact occurrences of the token itself (k = 1) */
+    uint32_t inf_n;                      /* infini-gram effective n (1 + context length) */
+    float inf_prob;                      /* infini-gram P(token | longest seen context) */
     uint32_t n_mems;
     int64_t mem_ids[XKSM_TOKEN_MEMS];    /* memories holding the longest k-gram */
     float mem_cos[XKSM_TOKEN_MEMS];      /* cosine of each memory vector to the context */
@@ -670,6 +673,10 @@ typedef struct xksm_stream xksm_stream;
 typedef void (*xksm_token_cb)(void *ctx, const xksm_token_aug *tok);
 
 xksm_status xksm_stream_open(xksm *db, xksm_stream **out);
+/* Optional filter: memories for which keep() returns 0 are not reported; the token then reports
+ * the longest of its n-grams (longest match, 4-, 3-, 2-gram) that has a kept memory. */
+typedef int (*xksm_stream_keep_fn)(void *ctx, int64_t memory_id);
+void xksm_stream_set_filter(xksm_stream *s, xksm_stream_keep_fn keep, void *ctx);
 xksm_status xksm_stream_feed(xksm_stream *s, const char *bytes, size_t n, xksm_token_cb cb,
                              void *ctx);
 xksm_status xksm_stream_finish(xksm_stream *s, xksm_token_cb cb, void *ctx);

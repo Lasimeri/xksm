@@ -65,8 +65,28 @@ struct xksm_stream {
     float mbuf[STREAM_DIM_MAX];
     evid ev[STREAM_EVID_MAX];
     size_t n_ev;
+    xksm_stream_keep_fn keep;
+    void *keep_ctx;
     xksm_stream_stats st;
 };
+
+void xksm_stream_set_filter(xksm_stream *s, xksm_stream_keep_fn keep, void *ctx)
+{
+    if (s) {
+        s->keep = keep;
+        s->keep_ctx = ctx;
+    }
+}
+
+/* copy the kept ids of src into a (up to XKSM_TOKEN_MEMS); returns how many were kept */
+static uint32_t take_kept(const xksm_stream *s, const int64_t *src, uint32_t n, xksm_token_aug *a)
+{
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n && k < XKSM_TOKEN_MEMS; ++i)
+        if (!s->keep || s->keep(s->keep_ctx, src[i]))
+            a->mem_ids[k++] = src[i];
+    return k;
+}
 
 static uint64_t now_ns(void)
 {
@@ -125,16 +145,33 @@ static void commit(xksm_stream *s, xksm_token_cb cb, void *cbx)
     s->win[s->win_n++] = a.tok_id;
     art_infini_hit h;
     if (art_infini_match(s->x->art, s->win, s->win_n, s->win_n - 1u, 0u, &h)) {
-        a.matched_len = h.matched_len;
-        a.occurrences = h.occurrences;
-        a.n_mems = h.n_docs < XKSM_TOKEN_MEMS ? h.n_docs : XKSM_TOKEN_MEMS;
-        for (uint32_t i = 0; i < a.n_mems; ++i)
-            a.mem_ids[i] = h.doc_ids[i];
+        /* longest n-gram with a kept memory: the longest match, then 4-, 3-, 2-gram */
+        if ((a.n_mems = take_kept(s, h.doc_ids, h.n_docs, &a)) != 0) {
+            a.matched_len = h.matched_len;
+            a.occurrences = h.occurrences;
+        } else if (h.matched_len > 4u && (a.n_mems = take_kept(s, h.quad_doc_ids, h.quad_n_docs, &a))) {
+            a.matched_len = 4u;
+            a.occurrences = h.quad_occ;
+        } else if (h.matched_len > 3u && (a.n_mems = take_kept(s, h.tri_doc_ids, h.tri_n_docs, &a))) {
+            a.matched_len = 3u;
+            a.occurrences = h.tri_occ;
+        } else if (h.matched_len > 2u && (a.n_mems = take_kept(s, h.bi_doc_ids, h.bi_n_docs, &a))) {
+            a.matched_len = 2u;
+            a.occurrences = h.bi_occ;
+        }
     }
     a.bi_occ = h.bi_occ;
     a.tri_occ = h.tri_occ;
     a.quad_occ = h.quad_occ;
     a.tail_len = h.tail_len;
+    a.uni_occ = h.uni_occ;
+    {
+        art_infini_lm lm; /* infini-gram LM over the window: effective n and P(token | context) */
+        if (art_infini_lm_at(s->x->art, s->win, s->win_n, s->win_n - 1u, &lm)) {
+            a.inf_n = lm.eff_n;
+            a.inf_prob = (float)lm.prob;
+        }
+    }
 
     /* 2. fused SIMD context step over the raw F16 word vector */
     if (s->dim && art_vocab_lookup_f16(s->x->art, s->tok, wl, s->vbuf, s->dim)) {

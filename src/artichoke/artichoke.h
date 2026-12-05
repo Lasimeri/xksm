@@ -275,6 +275,7 @@ typedef struct art_infini_hit {
     uint32_t quad_n_docs;
     int64_t quad_doc_ids[16];
     uint32_t tail_len;                       /* longest match found in the in-RAM tail tier */
+    uint32_t uni_occ;                        /* exact occurrences of the unigram (k = 1) */
 } art_infini_hit;
 
 uint32_t art_infini_tok_id(const char *tok, size_t len);
@@ -283,6 +284,24 @@ void art_infini_tail_free(art_db *db);
 int art_infini_has(art_db *db, uint64_t *n_tokens_out, uint64_t *n_docs_out);
 int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
                      uint32_t max_order, art_infini_hit *out);
+
+/* Infini-gram (Liu et al. 2024) language model at one position: with context toks[..pos-1],
+ * the effective n is 1 + the longest context suffix that occurs in the corpus (backoff to the
+ * unigram when none does); prob = cnt(context suffix + toks[pos]) / cnt(context suffix);
+ * next[] holds the most frequent continuations of that context suffix. Counts are summed over
+ * infini.idx and the live tail tier. Context length is bounded by ART_INFINI_MAX_LEN - 1. */
+#define ART_INFINI_NEXT 8u
+typedef struct art_infini_lm {
+    uint32_t eff_n;                          /* 1 + context suffix length used */
+    uint64_t cnt_ctx;                        /* count of the context suffix (corpus tokens if n=1) */
+    uint64_t cnt_next;                       /* count of the context suffix followed by toks[pos] */
+    double prob;                             /* cnt_next / cnt_ctx (0 when cnt_ctx = 0) */
+    uint32_t n_next;                         /* continuations listed (0 if the interval is huge) */
+    uint32_t next_tok[ART_INFINI_NEXT];
+    uint64_t next_cnt[ART_INFINI_NEXT];
+} art_infini_lm;
+int art_infini_lm_at(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t pos,
+                     art_infini_lm *out);
 
 /* Strict L3 hot-buffer ceiling (default 8 MiB) */
 size_t art_set_l3_budget(art_db *db, size_t bytes);
