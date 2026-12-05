@@ -86,7 +86,7 @@ xksm_status xksm__cache_init(xksm *x);
 void xksm__cache_free(xksm *x);
 void xksm__cache_records_delta(xksm *x, int64_t delta);
 int xksm__cache_get(xksm *x, xksm_id id, xksm_memory *out, xksm_status *rc); /* 1 = hit */
-void xksm__cache_put(xksm *x, const xksm_memory *m);
+void xksm__cache_put(xksm *x, const xksm_memory *m, int64_t generation);
 void xksm__cache_evict(xksm *x, xksm_id id);
 
 /* The handle's worker pools (core/xksm.c). */

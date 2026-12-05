@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2102,6 +2103,30 @@ static void select_from_pool(sel_state *st, ranked_cand *rc, size_t ncand, size_
     }
 }
 
+typedef struct turn_ngram_job {
+    const char *path;
+    const char *query;
+    xksm_ngram_opts opts;
+    xksm_ngram_result result;
+    xksm_status status;
+    int64_t generation_before;
+    int64_t generation_after;
+} turn_ngram_job;
+
+static void *turn_ngram_worker(void *arg)
+{
+    turn_ngram_job *job = arg;
+    xksm *worker = NULL;
+    job->status = xksm_open(job->path, &worker);
+    if (job->status == XKSM_OK) {
+        job->generation_before = art_change_counter(worker->art);
+        job->status = xksm_ngram_recall(worker, job->query, &job->opts, &job->result);
+        job->generation_after = art_change_counter(worker->art);
+    }
+    xksm_close(worker);
+    return NULL;
+}
+
 static size_t turn_context_eval(const hctx *h, const char *query, const char *session,
                                 const char *cwd, uint64_t turn, int is_mid_turn,
                                 size_t k_override, size_t cap_override, int track_session,
@@ -2189,9 +2214,29 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     ho_v.as_of_us = as_of_us;
     ho_v.budget_us = budget_us;
 
+    turn_ngram_job nj = {0};
+    nj.path = art_path(h->x->art);
+    nj.query = query;
+    nj.opts.mode = XKSM_NGRAM_MODE_FULL;
+    nj.opts.ns = (cross_mode > 0) ? NULL : h->ns;
+    nj.opts.cwd = cwd;
+    nj.opts.limit = k_max * 2u + 8u;
+    nj.opts.recency_days = recency_days;
+    nj.opts.bidirectional = 1;
+    int64_t start_generation = art_change_counter(h->x->art);
+    pthread_t ng_thread;
+    int ng_started = getenv("XKSM_PARALLEL_NGRAM") && strcmp(cfg.ngram_residency, "disk") == 0 &&
+                     nj.path && *nj.path && strcmp(nj.path, ":memory:") != 0 &&
+                     pthread_create(&ng_thread, NULL, turn_ngram_worker, &nj) == 0;
+
     xksm_hybrid_result r_v = {0}, r_c = {0};
-    if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho_v, &r_v) != XKSM_OK)
+    if (xksm__semantic_recall_nosnip(h->x, query, NULL, &ho_v, &r_v) != XKSM_OK) {
+        if (ng_started) {
+            pthread_join(ng_thread, NULL);
+            xksm_ngram_free(&nj.result);
+        }
         return 0;
+    }
 
     if (recall_code) {
         xksm_hybrid_opts ho_c = ho_v;
@@ -2202,15 +2247,17 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     /* PTECA per-token multi-order lookup (bi + tri + quad + dynamic Infini-gram) fused into
      * verbal pool prior to MMR dedup & dynamic budget allocation (DB + F16 n-grams ONLY). */
     {
-        xksm_ngram_opts nro = {0};
-        nro.mode = XKSM_NGRAM_MODE_FULL;
-        nro.ns = (cross_mode > 0) ? NULL : h->ns;
-        nro.cwd = cwd;
-        nro.limit = k_max * 2u + 8u;
-        nro.recency_days = recency_days;
-        nro.bidirectional = 1;
-        xksm_ngram_result ngr = {0};
-        if (xksm_ngram_recall(h->x, query, &nro, &ngr) == XKSM_OK && ngr.count > 0) {
+        if (ng_started)
+            pthread_join(ng_thread, NULL);
+        int64_t end_generation = art_change_counter(h->x->art);
+        if (!ng_started || nj.status != XKSM_OK || start_generation < 0 ||
+            nj.generation_before != start_generation || nj.generation_after != start_generation ||
+            end_generation != start_generation) {
+            xksm_ngram_free(&nj.result);
+            nj.status = xksm_ngram_recall(h->x, query, &nj.opts, &nj.result);
+        }
+        xksm_ngram_result ngr = nj.result;
+        if (nj.status == XKSM_OK && ngr.count > 0) {
             for (size_t ni = 0; ni < ngr.count; ++ni) {
                 const xksm_ngram_hit *nh = &ngr.hits[ni];
                 double boost = nh->score > 3.0 ? 3.0 : nh->score;
@@ -2236,8 +2283,8 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     }
                 }
             }
-            xksm_ngram_free(&ngr);
         }
+        xksm_ngram_free(&ngr);
     }
 
     size_t dim = xksm_semantic_dim(h->x);

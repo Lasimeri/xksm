@@ -770,7 +770,7 @@ typedef struct xksm_config {
     char backup_schedule[32];    /* "off", "hourly", "daily", "weekly" */
     int cache_mb;                /* host RAM memory buffer in MiB (0 = unlimited, default 256) */
     int l3_buffer_mb;            /* strict L3 cache hot vector buffer in MiB (1..32, default 8) */
-    char ngram_residency[16];    /* F16 n-gram table residency: "ram" (default) or "disk" */
+    char ngram_residency[16];    /* F16 n-gram table residency: "disk" (default) or "ram" */
 } xksm_config;
 
 /* Auto-detect host CPU core/thread topology (scales cleanly up to 64 cores / 128 threads). */

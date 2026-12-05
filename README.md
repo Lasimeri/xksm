@@ -282,7 +282,7 @@ Supported keys (20 parameters):
 `turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`, `mmr_max_cos`, `recency_days`,
 `cross_harness` (`off|project|all`), `recall_code` (`0|1`), `threads`, `embed_threads`,
 `cache_percent`, `cache_mb` (default `256` MiB host RAM buffer), `l3_buffer_mb` (default `8` MiB
-strict L3 hot buffer), `ngram_residency` (`ram|disk`, default `ram`, always F16),
+vector prefetch window), `ngram_residency` (`ram|disk`, default `disk`, always F16),
 `auto_rebuild_threshold`, `github_repo`, `backup_schedule`.
 
 ## The 9-tab terminal interface (`xksm-tui`)

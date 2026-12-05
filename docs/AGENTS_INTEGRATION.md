@@ -64,7 +64,7 @@ interactively inside `xksm-tui` Tab `8 Config & Tuning`:
 | `cache_percent` | `XKSM_CACHE_PERCENT` | Tier-1 RAM record cache share (`5..50`, default `25`) |
 | `cache_mb` | `XKSM_CACHE_MB` | Host RAM memory buffer ceiling in MiB (`0` = unlimited, default `256`) |
 | `l3_buffer_mb` | `XKSM_L3_MB` | Strict L3 cache hot vector buffer cap in MiB (`1..32`, default `8`; cold overflow streams NTA) |
-| `ngram_residency` | `XKSM_NGRAM_MODE` | Context-enhancing F16 n-gram table residency: `ram` (default, pinned F16) or `disk` (mmap F16; never Q4) |
+| `ngram_residency` | `XKSM_NGRAM_MODE` | Context-enhancing F16 n-gram table residency: `disk` (default, mmap F16) or `ram` (heap copy; never Q4) |
 | `auto_rebuild_threshold` | `XKSM_AUTO_REBUILD_THRESHOLD` | Store growth ratio triggering background semantic rebuild |
 | `github_repo` | `XKSM_GITHUB_REPO` | Private GitHub repository for CNSA 2.0 backup and `xksm sync` |
 | `backup_schedule` | `XKSM_BACKUP_SCHEDULE` | Automated backup cadence (`hourly\|daily\|weekly\|off`) |

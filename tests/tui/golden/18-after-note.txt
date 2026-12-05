@@ -5,7 +5,7 @@
 │store fixture.xksm   session mirrors root                                                                                                                                                             │
 │engine artichoke-v1, library 0.6.0, schema 5, SIMD avx2+fma, total disk 0.17 MiB                                                                                                                      │
 │13 active memories, 4 sessions, generation 45, threads 8/16                                                                                                                                           │
-│RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 19, misses 53                                                                                                                      │
+│RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 17, misses 55                                                                                                                      │
 │everything stays local; store permissions mode 700: private to this user                                                                                                                              │
 │integrity ##:##:##: 12 memories, 12 sources, 12 session files: every SHA-256 + SHA3-512 matches in # s                                                                                                │
 │                                                                                                                                                                                                      │

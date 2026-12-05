@@ -11,6 +11,7 @@ typedef struct entry {
     xksm_memory m;   /* m.ns and m.text point into blob */
     char *blob;
     uint32_t bytes;  /* RAM charged to this entry (blob + entry + index slots) */
+    uint64_t generation; /* store view from which this record was read */
     uint8_t ref;     /* CLOCK reference bit */
 } entry;
 
@@ -243,16 +244,22 @@ int xksm__cache_get(xksm *x, xksm_id id, xksm_memory *out, xksm_status *rc)
         ++c->misses;
         return 0;
     }
+    int64_t current = art_change_counter(c->db);
+    if (current < 0 || c->e[k].generation != (uint64_t)current) {
+        drop(c, (uint32_t)k);
+        ++c->misses;
+        return 0;
+    }
     c->e[k].ref = 1;
     ++c->hits;
     *rc = copy_out(&c->e[k].m, out) ? XKSM_OK : XKSM_ENOMEM;
     return 1;
 }
 
-void xksm__cache_put(xksm *x, const xksm_memory *m)
+void xksm__cache_put(xksm *x, const xksm_memory *m, int64_t generation)
 {
     struct xksm_cache *c = x->cache;
-    if (!c)
+    if (!c || generation < 0)
         return;
     if (!c->counted)
         ensure_counted(c);
@@ -282,6 +289,7 @@ void xksm__cache_put(xksm *x, const xksm_memory *m)
     e->m.ns = blob;
     e->m.text = blob + nl + 1;
     e->blob = blob;
+    e->generation = (uint64_t)generation;
     e->bytes = (uint32_t)cost;
     e->ref = 0; /* earns its bit on the first hit; a one-time scan is evicted first */
     c->bytes += cost;

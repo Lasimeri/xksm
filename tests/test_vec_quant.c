@@ -115,7 +115,7 @@ int main(int argc, char **argv)
     xksm_config_defaults(&cfg);
     CHECK(cfg.cache_mb == 256);
     CHECK(cfg.l3_buffer_mb == 8);
-    CHECK(strcmp(cfg.ngram_residency, "ram") == 0);
+    CHECK(strcmp(cfg.ngram_residency, "disk") == 0);
 
     /* 4. Store integration with 9000 vectors (crosses 8192 adaptive Q4 threshold) */
     xksm *x = NULL;

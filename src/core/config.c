@@ -66,7 +66,7 @@ void xksm_config_defaults(xksm_config *cfg)
     cfg->cache_percent = XKSM_CACHE_PCT_DEFAULT;
     cfg->cache_mb = XKSM_CACHE_MB_DEFAULT;
     cfg->l3_buffer_mb = XKSM_L3_MB_DEFAULT;
-    snprintf(cfg->ngram_residency, sizeof cfg->ngram_residency, "ram");
+    snprintf(cfg->ngram_residency, sizeof cfg->ngram_residency, "disk");
     cfg->auto_rebuild_threshold = 500;
     cfg->github_repo[0] = 0;
     snprintf(cfg->backup_schedule, sizeof cfg->backup_schedule, "off");
@@ -296,7 +296,7 @@ xksm_status xksm_config_save(const xksm_config *cfg)
                      clamp_int(cfg->cache_mb, 0, 65536),
                      clamp_int(cfg->l3_buffer_mb > 0 ? cfg->l3_buffer_mb : XKSM_L3_MB_DEFAULT,
                                XKSM_L3_MB_MIN, XKSM_L3_MB_MAX),
-                     (!strcmp(cfg->ngram_residency, "disk")) ? "disk" : "ram",
+                     (!strcmp(cfg->ngram_residency, "ram")) ? "ram" : "disk",
                      clamp_int(cfg->auto_rebuild_threshold, 50, 50000),
                      cfg->github_repo,
                      cfg->backup_schedule[0] ? cfg->backup_schedule : "off");

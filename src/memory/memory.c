@@ -204,6 +204,9 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *out)
             xksm__sched_record(x->sched, XKSM_STAGE_CACHE_GET, (xksm__now_s() - t0) * 1e6, 1u);
         return crc;
     }
+    /* Capture before the read: a refresh during cache admission must not label an
+     * older record with a generation committed after that read. */
+    int64_t read_generation = art_change_counter(x->art);
     xksm_status rc = art_memory_get(x->art, id, out);
     if (rc == XKSM_OK) {
         uint8_t chk[32], chk3[64];
@@ -213,7 +216,7 @@ xksm_status xksm_memory_get(xksm *x, xksm_id id, xksm_memory *out)
             xksm_memory_free(out);
             return xksm__fail(x, XKSM_ECORRUPT, "memory %lld: digest mismatch", (long long)id);
         }
-        xksm__cache_put(x, out);
+        xksm__cache_put(x, out, read_generation);
         art_telem_record_io(x->art, (uint64_t)out->text_len, 0ull);
     } else if (rc != XKSM_ENOTFOUND) {
         return xksm__fail(x, rc, "memory get %lld: %s", (long long)id, art_errmsg(x->art));

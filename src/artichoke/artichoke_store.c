@@ -1282,7 +1282,7 @@ xksm_status art_open(const char *dir_path, int read_only, art_db **out)
         db->telem.fd = -1;
     db->events_fd = -1;
     db->l3_budget_bytes = XKSM_L3_BYTES_DEFAULT;
-    db->ngram_in_ram = 1;
+    db->ngram_in_ram = 0;
     for (uint32_t i = 0; i < ART_MAX_MODELS; ++i) {
         db->models[i].vecs.fd = -1;
         db->models[i].bits.fd = -1;

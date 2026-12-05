@@ -495,6 +495,8 @@ for pre_h in claude-code codex; do
     printf 'pretoolmarker782 lattice cache eviction context' | "$X" turn --harness "$pre_h" --session pre-old --role assistant --cwd /tmp/pre > /dev/null
     pre_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | "$X" hook --harness "$pre_h")
     check "$pre_h PreToolUse context" 1 "$(printf '%s' "$pre_out" | grep -c '"hookEventName":"PreToolUse".*additionalContext.*pretoolmarker782')"
+    parallel_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | XKSM_PARALLEL_NGRAM=1 "$X" hook --harness "$pre_h")
+    check "$pre_h parallel n-gram result equals serial" "$pre_out" "$parallel_out"
 done
 
 

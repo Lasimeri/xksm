@@ -2,6 +2,7 @@
  * propagation, copy independence, capacity tracking, randomized oracle check.
  * argv[1] = scratch database path. */
 #include "test.h"
+#include "internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -187,6 +188,35 @@ int main(int argc, char **argv)
     CHECK(s.resident == 0 && s.bytes == 0);
     CHECK(text_is(x, id[200], 200) || !alive[200]);
     CHECK(stats(x).resident == 0);
+
+    /* A different handle can delete a record already resident in this handle. */
+    xksm_cache_set_byte_limit(x, XKSM_CACHE_BYTES_DEFAULT);
+    xksm_id shared_id = 0;
+    xksm_memory_in shared = {0};
+    shared.category = XKSM_CAT_EPISODIC;
+    shared.text = "cache cross handle deletion sentinel";
+    shared.text_len = strlen(shared.text);
+    CHECK(xksm_memory_add(x, &shared, &shared_id) == XKSM_OK);
+    CHECK(xksm_memory_get(x, shared_id, &m) == XKSM_OK);
+    xksm_memory_free(&m);
+    xksm *other = NULL;
+    CHECK(xksm_open(path, &other) == XKSM_OK);
+    CHECK(xksm_memory_delete(other, shared_id) == XKSM_OK);
+    CHECK(xksm_memory_get(x, shared_id, &m) == XKSM_ENOTFOUND);
+
+    /* Admission after a foreign commit must retain the generation captured before
+     * the read, even if the local handle has refreshed in the meantime. */
+    shared.text = "cache late admission sentinel";
+    shared.text_len = strlen(shared.text);
+    CHECK(xksm_memory_add(x, &shared, &shared_id) == XKSM_OK);
+    int64_t old_generation = art_change_counter(x->art);
+    CHECK(art_memory_get(x->art, shared_id, &m) == XKSM_OK);
+    CHECK(xksm_memory_delete(other, shared_id) == XKSM_OK);
+    (void)art_memory_count(x->art, NULL);
+    xksm__cache_put(x, &m, old_generation);
+    xksm_memory_free(&m);
+    CHECK(xksm_memory_get(x, shared_id, &m) == XKSM_ENOTFOUND);
+    xksm_close(other);
 
     xksm_close(x);
     remove_db(path);
