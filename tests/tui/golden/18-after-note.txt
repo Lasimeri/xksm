@@ -3,7 +3,7 @@
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Store Health & Integrity ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │store fixture.xksm   session mirrors root                                                                                                                                                             │
-│engine artichoke-v1, library 0.7.0, schema 5, SIMD avx2+fma, total disk 0.17 MiB                                                                                                                      │
+│engine artichoke-v1, library 0.9.0, schema 5, SIMD avx2+fma, total disk 0.17 MiB                                                                                                                      │
 │13 active memories, 4 sessions, generation 45, threads 8/16                                                                                                                                           │
 │RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 17, misses 55                                                                                                                      │
 │everything stays local; store permissions mode 700: private to this user                                                                                                                              │

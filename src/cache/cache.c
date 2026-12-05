@@ -57,7 +57,7 @@ static uint64_t tok_sig64(const char *s, size_t n)
     uint64_t sig = 0ull;
     uint32_t h = 2166136261u;
     size_t tlen = 0;
-    size_t lim = n > 8192u ? 8192u : n;
+    size_t lim = n; /* scan full text, no token/byte ingest cap */
     for (size_t i = 0; i <= lim; ++i) {
         uint8_t c = (i < lim) ? k_sig_lut[(uint8_t)s[i]] : 0u;
         if (c) {

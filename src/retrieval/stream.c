@@ -27,7 +27,7 @@
 #include <string.h>
 #include <time.h>
 
-#define STREAM_WIN 32u   /* token ids kept for the k-gram window (= ART_INFINI_MAX_LEN) */
+#define STREAM_WIN_INIT 64u /* initial dynamic heap window for unbounded infini-gram queries */
 #define STREAM_DIM_MAX 512u
 #define STREAM_DECAY 0.85f
 #define STREAM_EVID_MAX 256u
@@ -57,8 +57,9 @@ struct xksm_stream {
     size_t dim;                  /* vocab dimension, 0 = no vocab.f16 */
     char tok[65];                /* pending (uncommitted) token bytes, lowercase, capped at 64 */
     size_t tok_n;                /* bytes of the pending token seen (may exceed 64) */
-    uint32_t win[STREAM_WIN];    /* last committed token ids, oldest first */
+    uint32_t *win;               /* committed token ids, oldest first (heap-grown, unbounded) */
     size_t win_n;
+    size_t win_cap;
     float ctx[STREAM_DIM_MAX];
     float ctx_norm2;
     uint16_t vbuf[STREAM_DIM_MAX];
@@ -137,14 +138,22 @@ static void commit(xksm_stream *s, xksm_token_cb cb, void *cbx)
     a.text_len = (uint32_t)wl;
     memcpy(a.text, s->tok, wl < XKSM_TOKEN_TEXT - 1u ? wl : XKSM_TOKEN_TEXT - 1u);
 
-    /* 1. window of the last 32 committed ids, this token last */
-    if (s->win_n == STREAM_WIN) {
-        memmove(s->win, s->win + 1, (STREAM_WIN - 1u) * sizeof s->win[0]);
-        s->win_n--;
+    /* 1. dynamic unbounded window of committed token ids, this token last */
+    if (s->win_n == s->win_cap) {
+        size_t ncap = s->win_cap ? s->win_cap * 2u : STREAM_WIN_INIT;
+        uint32_t *nw = realloc(s->win, ncap * sizeof *nw);
+        if (nw) {
+            s->win = nw;
+            s->win_cap = ncap;
+        } else if (s->win_n > 0) {
+            memmove(s->win, s->win + 1, (s->win_n - 1u) * sizeof s->win[0]);
+            s->win_n--;
+        }
     }
-    s->win[s->win_n++] = a.tok_id;
-    art_infini_hit h;
-    if (art_infini_match(s->x->art, s->win, s->win_n, s->win_n - 1u, 0u, &h)) {
+    if (s->win && s->win_n < s->win_cap)
+        s->win[s->win_n++] = a.tok_id;
+    art_infini_hit h = {0};
+    if (s->win_n > 0 && art_infini_match(s->x->art, s->win, s->win_n, s->win_n - 1u, 0u, &h)) {
         /* longest n-gram with a kept memory: the longest match, then 4-, 3-, 2-gram */
         if ((a.n_mems = take_kept(s, h.doc_ids, h.n_docs, &a)) != 0) {
             a.matched_len = h.matched_len;
@@ -167,7 +176,7 @@ static void commit(xksm_stream *s, xksm_token_cb cb, void *cbx)
     a.uni_occ = h.uni_occ;
     {
         art_infini_lm lm; /* infini-gram LM over the window: effective n and P(token | context) */
-        if (art_infini_lm_at(s->x->art, s->win, s->win_n, s->win_n - 1u, &lm)) {
+        if (s->win_n > 0 && art_infini_lm_at(s->x->art, s->win, s->win_n, s->win_n - 1u, &lm)) {
             a.inf_n = lm.eff_n;
             a.inf_prob = (float)lm.prob;
         }
@@ -265,5 +274,7 @@ void xksm_stream_get_stats(const xksm_stream *s, xksm_stream_stats *out)
 
 void xksm_stream_close(xksm_stream *s)
 {
+    if (s)
+        free(s->win);
     free(s);
 }

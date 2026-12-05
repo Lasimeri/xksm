@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 #define XKSM_VERSION_MAJOR 0
-#define XKSM_VERSION_MINOR 7
+#define XKSM_VERSION_MINOR 9
 #define XKSM_VERSION_PATCH 0
 
 /* Schema version written to PRAGMA user_version by the newest migration. */
@@ -51,7 +51,7 @@ typedef enum xksm_state {
     /* Deleted memories are removed, not stored with a state. */
 } xksm_state;
 
-/* Library version string, e.g. "0.7.0". */
+/* Library version string, e.g. "0.9.0". */
 const char *xksm_version(void);
 
 /* Active host-CPU SIMD kernel tier selected at runtime via CPUID:
@@ -693,6 +693,8 @@ void xksm_stream_close(xksm_stream *s);
 #define XKSM_CACHE_PCT_DEFAULT 25
 #define XKSM_CACHE_MB_DEFAULT 256
 #define XKSM_CACHE_BYTES_DEFAULT ((size_t)XKSM_CACHE_MB_DEFAULT << 20) /* 256 MiB host RAM buffer */
+#define XKSM_CACHE_EXPANDED_MIN_MB 4096                                /* 4 GiB expanded min */
+#define XKSM_CACHE_EXPANDED_MAX_MB 16384                               /* 16 GiB expanded max */
 #define XKSM_L3_MB_MIN 1
 #define XKSM_L3_MB_MAX 32
 #define XKSM_L3_MB_DEFAULT 8
@@ -954,11 +956,15 @@ typedef struct xksm_hook_event {
     uint32_t per_tok_injected;
     uint32_t per_tok_recalled;
     uint32_t kv_delta_skips;
+    uint32_t block_len;          /* v4: full injected block byte length (before payload cap) */
+    uint32_t block_tokens;       /* v4: estimated tokens in injected block */
+    uint32_t phase;              /* v4: 0=other 1=prompt 2=pre-tool 3=post-tool 4=pre-turn 5=post-gen */
+    uint8_t block_sha256[32];    /* v4: SHA-256 of full injected block */
     char harness[24];
     char event[32];
     char session[64];
     char query[256];
-    char payload[1596];
+    char payload[1552];
 } xksm_hook_event;
 
 xksm_status xksm_telemetry_get(xksm *db, xksm_telemetry *out);

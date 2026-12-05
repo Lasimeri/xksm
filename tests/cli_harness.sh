@@ -518,5 +518,44 @@ pg_out2=$(printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"Us
 check "pending evidence is consumed once" 0 "$(printf '%s' "$pg_out2" | grep -c 'FULLGENMARK')"
 pb_out=$(printf '{"session_id":"ptok-new2","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CHARS=400 "$X" hook)
 check "a memory larger than the budget is skipped, never cut" 0 "$(printf '%s' "$pb_out" | grep -c 'per-token-ngram')"
+
+# Per-token quality gates (INFINI_UNBOUNDED_TODO §1.4): XKSM_PTOK_MIN_K, XKSM_PTOK_MAX_OCC, body dedup
+printf 'cobalt_pair1 cobalt_pair2 unique_tail_bigram_only_mark' |
+    "$X" turn --harness claude-code --session ptok-bg --role assistant --cwd /tmp/pt > /dev/null
+bg_def=$(printf '{"session_id":"ptok-bg-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"cobalt_pair1 cobalt_pair2"}' | "$X" hook)
+check "default XKSM_PTOK_MIN_K=3 skips bigram-only match" 0 "$(printf '%s' "$bg_def" | sed -n '/per-token-ngram/p' | grep -c 'unique_tail_bigram_only_mark')"
+bg_k2=$(printf '{"session_id":"ptok-bg-q2","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"cobalt_pair1 cobalt_pair2"}' | XKSM_PTOK_MIN_K=2 "$X" hook)
+check "XKSM_PTOK_MIN_K=2 admits bigram match" 1 "$(printf '%s' "$bg_k2" | sed 's/.*per-token-ngram//' | grep -c 'unique_tail_bigram_only_mark')"
+
+# Rarity filter: 10 distinct memories sharing boilerplate trigram exceed default XKSM_PTOK_MAX_OCC=8
+i=0
+while [ $i -lt 10 ]; do
+    printf 'boiler_common_one boiler_common_two boiler_common_three distinct_body_%02d' "$i" |
+        "$X" turn --harness claude-code --session "ptok-occ-$i" --role assistant --cwd /tmp/pt > /dev/null
+    i=$((i + 1))
+done
+occ_out=$(printf '{"session_id":"ptok-occ-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"boiler_common_one boiler_common_two boiler_common_three"}' | "$X" hook)
+check "XKSM_PTOK_MAX_OCC=8 drops high-frequency boilerplate trigram" 0 "$(printf '%s' "$occ_out" | sed -n '/per-token-ngram/p' | grep -c 'distinct_body_')"
+
+# Body content-hash dedup: identical body in two different sessions shown once in ptok block
+printf 'saffron obsidian prism lattice DEDUPBODYMARK' |
+    "$X" turn --harness claude-code --session ptok-dup1 --role assistant --cwd /tmp/pt > /dev/null
+printf 'saffron obsidian prism lattice DEDUPBODYMARK' |
+    "$X" turn --harness claude-code --session ptok-dup2 --role assistant --cwd /tmp/pt > /dev/null
+dup_out=$(printf '{"session_id":"ptok-dup-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"inspect saffron obsidian prism lattice"}' | "$X" hook)
+dup_cnt=$(printf '%s' "$dup_out" | sed 's/.*per-token-ngram//' | grep -o 'DEDUPBODYMARK' | wc -l | tr -d ' ')
+check "ptok_format deduplicates identical cleaned bodies across sessions" 1 "$dup_cnt"
+
+# xksm stream CLI (PTECA T.4): emits one JSON line per committed token with infini-gram match
+st_out=$(printf 'why quartz harbor protocol' | "$X" stream --harness claude-code --session ptok-stream)
+check "xksm stream emits 4 JSONL lines for 4 tokens" 4 "$(printf '%s\n' "$st_out" | grep -c '"lookup_ns":')"
+check "xksm stream reports 3-gram match on protocol" 1 "$(printf '%s\n' "$st_out" | grep -c '"tok":"protocol","k":3,')"
+
+# Hash-only append-only hook ledger (PTECA X.3): .ledger/claude-code/ptok-new.jsonl exists, no plaintext
+LEDGER_F="$XKSM_HOME/.ledger/claude-code/ptok-new.jsonl"
+check "hook hash ledger jsonl created" 1 "$( [ -s "$LEDGER_F" ] && echo 1 || echo 0 )"
+check "hook hash ledger has valid chain_sha256 and prefix_ok" 1 "$(grep -c '"chain_sha256":"[0-9a-f]\{64\}","prefix_ok":true' "$LEDGER_F" | awk '{print ($1>=1)?1:0}')"
+check "hook hash ledger leaks zero plaintext" 0 "$(grep -c 'FULLTAILMARK' "$LEDGER_F" || true)"
+
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

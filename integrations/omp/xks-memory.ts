@@ -36,9 +36,10 @@
  * XKSM_TURN_HI_COS, XKSM_TURN_MIN_BM25, XKSM_INJECT_COOLDOWN as for the CLI.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 
 const HARNESS = "omp";
 const HOOK_TIMEOUT_MS = 20000;
@@ -201,6 +202,144 @@ function boundText(s: string, limit: number): string {
   return s.length > limit ? s.slice(0, limit) : s;
 }
 
+/* ---- Append-only immutable context ledger (PTECA X.1 / X.2 / X.3) --------------------------
+ * Every injected block is created once, keyed by its anchor message index & digest, persisted
+ * per session under $XKSM_HOME/.ledger/omp/<session>.state.json, and re-inserted byte-identically
+ * after its anchor message on every subsequent `context` call so request k is a strict byte
+ * prefix of request k+1. A separate hash-only JSONL audit log (.jsonl, zero text) records every
+ * call's message digests, chain digest, prefix_ok verdict, and block positions/lengths/digests. */
+
+interface LedgerBlock {
+  anchorIdx: number;
+  anchorDigest: string;
+  message: Record<string, unknown>;
+  len: number;
+  sha256: string;
+}
+
+interface SessionLedger {
+  version: 1;
+  call: number;
+  lastMsgDigests: string[];
+  lastChain: string;
+  blocks: LedgerBlock[];
+}
+
+function stableJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(stableJson).join(",") + "]";
+  const keys = Object.keys(v as Record<string, unknown>).sort();
+  return (
+    "{" +
+    keys
+      .map((k) => JSON.stringify(k) + ":" + stableJson((v as Record<string, unknown>)[k]))
+      .join(",") +
+    "}"
+  );
+}
+
+function sha256Hex(s: string): string {
+  return createHash("sha256").update(s, "utf8").digest("hex");
+}
+
+function sanitizeSessionTok(s: string): string {
+  const clean = (s || "unknown").replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.\.+/g, "_");
+  return clean || "unknown";
+}
+
+function ledgerDir(): string {
+  const root = process.env.XKSM_HOME || join(homedir(), "XKS-memories");
+  const dir = join(root, ".ledger", HARNESS);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    /* ignore */
+  }
+  return dir;
+}
+
+function ledgerStatePath(session: string): string {
+  return join(ledgerDir(), `${sanitizeSessionTok(session)}.state.json`);
+}
+
+function ledgerLogPath(session: string): string {
+  return join(ledgerDir(), `${sanitizeSessionTok(session)}.jsonl`);
+}
+
+function emptyLedger(): SessionLedger {
+  return { version: 1, call: 0, lastMsgDigests: [], lastChain: "0".repeat(64), blocks: [] };
+}
+
+function loadLedger(cache: Map<string, SessionLedger>, session: string): SessionLedger {
+  const hit = cache.get(session);
+  if (hit) return hit;
+  try {
+    const p = ledgerStatePath(session);
+    if (existsSync(p)) {
+      const parsed = JSON.parse(readFileSync(p, "utf8"));
+      if (parsed && parsed.version === 1 && Array.isArray(parsed.blocks)) {
+        const L: SessionLedger = {
+          version: 1,
+          call: typeof parsed.call === "number" ? parsed.call : 0,
+          lastMsgDigests: Array.isArray(parsed.lastMsgDigests) ? parsed.lastMsgDigests : [],
+          lastChain: typeof parsed.lastChain === "string" ? parsed.lastChain : "0".repeat(64),
+          blocks: parsed.blocks,
+        };
+        cache.set(session, L);
+        return L;
+      }
+    }
+  } catch {
+    /* fall through to empty ledger */
+  }
+  const L = emptyLedger();
+  cache.set(session, L);
+  return L;
+}
+
+function saveLedger(session: string, L: SessionLedger) {
+  try {
+    const p = ledgerStatePath(session);
+    const tmp = `${p}.tmp.${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(L), { mode: 0o600 });
+    renameSync(tmp, p);
+  } catch {
+    /* non-fatal */
+  }
+}
+
+function clearLedger(cache: Map<string, SessionLedger>, session: string) {
+  cache.delete(session);
+  try {
+    const p = ledgerStatePath(session);
+    if (existsSync(p)) unlinkSync(p);
+  } catch {
+    /* non-fatal */
+  }
+}
+
+function appendLedgerAudit(
+  session: string,
+  entry: {
+    ts_ms: number;
+    call: number;
+    msg_count: number;
+    msg_digests: string[];
+    chain_sha256: string;
+    prefix_ok: boolean;
+    reused: number;
+    fresh: number;
+    reused_bytes: number;
+    blocks: Array<{ anchor_idx: number; pos: number; len: number; sha256: string }>;
+  },
+) {
+  try {
+    appendFileSync(ledgerLogPath(session), JSON.stringify(entry) + "\n", { mode: 0o600 });
+  } catch {
+    /* non-fatal */
+  }
+}
+
 export default function xksMemory(pi: any) {
   if (!BIN) return;
 
@@ -209,6 +348,10 @@ export default function xksMemory(pi: any) {
   /** cache last user prompt & assistant step per session for coherent mid-turn queries */
   const sessionPrompt = new Map<string, string>();
   const sessionRecent = new Map<string, string>();
+  /** immutable append-only context ledger per session (persisted across restarts) */
+  const sessionLedgers = new Map<string, SessionLedger>();
+  /** real-time message_update delta buffer per session */
+  const streamBuf = new Map<string, string>();
 
   pi.on("before_agent_start", (event: any, ctx: any) => {
     const prompt: string = typeof event?.prompt === "string" ? event.prompt : "";
@@ -307,6 +450,8 @@ export default function xksMemory(pi: any) {
 
   pi.on("session_compact", (event: any, ctx: any) => {
     const session = sessionId(ctx);
+    clearLedger(sessionLedgers, session);
+    streamBuf.delete(session);
     callHookSync({
       hook_event_name: "PreCompact",
       session_id: session,
@@ -319,8 +464,9 @@ export default function xksMemory(pi: any) {
     compactRestore.set(session, summary);
   });
 
-  /** Fires right before EVERY model call in omp: attempts dynamic recall before each eligible model call,
-   * contextually coherent recall grounded in the turn + recent conversation context. */
+  /** Fires right before EVERY model call in omp: maintains the immutable append-only context
+   * ledger (X.1/X.2/X.3) so every earlier injected block is re-inserted byte-identically after
+   * its anchor message and fresh turn evidence is appended only at the tail. */
   pi.on("context", (event: any, ctx: any) => {
     if (!Array.isArray(event?.messages) || event.messages.length === 0) return;
     const session = sessionId(ctx);
@@ -332,27 +478,50 @@ export default function xksMemory(pi: any) {
 
     const hasCompact = compactRestore.has(session);
     const summary = hasCompact ? compactRestore.get(session) || "" : "";
-    if (hasCompact) compactRestore.delete(session);
+    if (hasCompact) {
+      compactRestore.delete(session);
+      clearLedger(sessionLedgers, session);
+    }
 
+    const ledger = loadLedger(sessionLedgers, session);
+    const canonMsgs: any[] = event.messages;
+    const canonDigests = canonMsgs.map((m) => sha256Hex(stableJson(m)));
+
+    /* Validate existing frozen blocks against their canonical anchors (prune on external rewind) */
+    let validCount = 0;
+    for (const b of ledger.blocks) {
+      if (b.anchorIdx < canonMsgs.length && canonDigests[b.anchorIdx] === b.anchorDigest) {
+        validCount++;
+      } else {
+        break;
+      }
+    }
+    if (validCount < ledger.blocks.length) {
+      ledger.blocks = ledger.blocks.slice(0, validCount);
+    }
+
+    const reusedCount = ledger.blocks.length;
+    let reusedBytes = 0;
+    for (const b of ledger.blocks) reusedBytes += b.len;
+
+    const tailIdx = canonMsgs.length - 1;
+    const alreadyAnchoredAtTail =
+      ledger.blocks.length > 0 && ledger.blocks[ledger.blocks.length - 1].anchorIdx === tailIdx;
+
+    let freshCount = 0;
     const sig = hasCompact ? `compact:${summary.slice(0, 64)}` : extracted.tailSig;
-    if (!sig) return;
-
-    const context = callHookSync({
-      hook_event_name: "PreTurn",
-      session_id: session,
-      cwd,
-      prompt: extracted.prompt || sessionPrompt.get(session) || "",
-      tool_name: hasCompact ? "compaction" : "",
-      tool_response: hasCompact ? summary : "",
-      turn_context: extracted.turnCtx,
-    });
-    if (!context) return;
-    /* Append-only delta at message tail ONLY: never mutate, filter, or rewrite any earlier
-     * message in event.messages[0..N-1] so earlier message objects stay unchanged; provider cache reuse is not observable here. */
-    return {
-      messages: [
-        ...event.messages,
-        {
+    if (!alreadyAnchoredAtTail && sig) {
+      const context = callHookSync({
+        hook_event_name: "PreTurn",
+        session_id: session,
+        cwd,
+        prompt: extracted.prompt || sessionPrompt.get(session) || "",
+        tool_name: hasCompact ? "compaction" : "",
+        tool_response: hasCompact ? summary : "",
+        turn_context: extracted.turnCtx,
+      });
+      if (context) {
+        const frozenMsg: Record<string, unknown> = {
           role: "custom",
           customType: "xks-memory",
           content: context,
@@ -362,13 +531,108 @@ export default function xksMemory(pi: any) {
             harness: HARNESS,
             session,
             kind: hasCompact ? "post-compact" : "pre-turn",
-            providerCache: "unobserved",
-            mode: "hook-context",
+            mode: "hook-context-ledger",
+            anchorIdx: tailIdx,
           },
           timestamp: Date.now(),
-        },
-      ],
-    };
+        };
+        const msgDigest = sha256Hex(stableJson(frozenMsg));
+        ledger.blocks.push({
+          anchorIdx: tailIdx,
+          anchorDigest: canonDigests[tailIdx],
+          message: frozenMsg,
+          len: Buffer.byteLength(context, "utf8"),
+          sha256: msgDigest,
+        });
+        freshCount = 1;
+      }
+    }
+
+    /* Assemble outMessages: canonical messages with frozen ledger blocks re-inserted after anchors */
+    const blockByAnchor = new Map<number, LedgerBlock>();
+    for (const b of ledger.blocks) blockByAnchor.set(b.anchorIdx, b);
+
+    const outMessages: any[] = [];
+    const outDigests: string[] = [];
+    const blockAudit: Array<{ anchor_idx: number; pos: number; len: number; sha256: string }> = [];
+    for (let i = 0; i < canonMsgs.length; ++i) {
+      outMessages.push(canonMsgs[i]);
+      outDigests.push(canonDigests[i]);
+      const blk = blockByAnchor.get(i);
+      if (blk) {
+        const pos = outMessages.length;
+        outMessages.push(blk.message);
+        outDigests.push(blk.sha256);
+        blockAudit.push({ anchor_idx: i, pos, len: blk.len, sha256: blk.sha256 });
+      }
+    }
+
+    /* Verify strict prefix preservation against previous call (hashes only) */
+    let prefixOk = true;
+    if (ledger.lastMsgDigests.length > 0) {
+      if (outDigests.length < ledger.lastMsgDigests.length) {
+        prefixOk = false;
+      } else {
+        for (let i = 0; i < ledger.lastMsgDigests.length; ++i) {
+          if (outDigests[i] !== ledger.lastMsgDigests[i]) {
+            prefixOk = false;
+            break;
+          }
+        }
+      }
+    }
+
+    ledger.call += 1;
+    ledger.lastMsgDigests = outDigests;
+    ledger.lastChain = sha256Hex(`${ledger.lastChain}:${outDigests.join(",")}`);
+    saveLedger(session, ledger);
+
+    appendLedgerAudit(session, {
+      ts_ms: Date.now(),
+      call: ledger.call,
+      msg_count: outMessages.length,
+      msg_digests: outDigests,
+      chain_sha256: ledger.lastChain,
+      prefix_ok: prefixOk,
+      reused: reusedCount,
+      fresh: freshCount,
+      reused_bytes: reusedBytes,
+      blocks: blockAudit,
+    });
+
+    if (ledger.blocks.length === 0) return;
+    return { messages: outMessages };
+  });
+
+  /** Real-time generation stream observer (PTECA X.5): incrementally feeds committed token
+   * spans from omp `message_update` deltas to PostGen so pending evidence warms mid-generation. */
+  pi.on("message_update", (event: any, ctx: any) => {
+    const delta =
+      typeof event?.delta === "string"
+        ? event.delta
+        : typeof event?.assistantMessageEvent?.delta === "string"
+          ? event.assistantMessageEvent.delta
+          : "";
+    if (!delta) return;
+    const session = sessionId(ctx);
+    const acc = (streamBuf.get(session) || "") + delta;
+    if (acc.length >= 128) {
+      const cut = acc.lastIndexOf(" ");
+      if (cut > 32) {
+        const committed = stripInjectedRefs(acc.slice(0, cut));
+        streamBuf.set(session, acc.slice(cut + 1));
+        if (committed) {
+          callHookAsync({
+            hook_event_name: "PostGen",
+            session_id: session,
+            cwd: typeof ctx?.cwd === "string" ? ctx.cwd : "",
+            generated_text: boundText(committed, 800),
+          });
+        }
+        return;
+      }
+    }
+    streamBuf.set(session, acc.length > 1024 ? acc.slice(-1024) : acc);
   });
 
   pi.on("message_end", (event: any, ctx: any) => {

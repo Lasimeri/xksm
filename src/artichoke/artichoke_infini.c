@@ -1,15 +1,15 @@
-/* artichoke_infini.c: Dynamic Variable-Length Infini-Gram Suffix Array (infini.idx, ARTINF01).
+/* artichoke_infini.c: Unbounded Dynamic Variable-Length Infini-Gram Suffix Array (infini.idx, v2).
  *
- * Indexes every active memory's normalized token stream in REVERSED order per document with a
- * 0-sentinel delimiter, sorted up to ART_INFINI_MAX_LEN (32) tokens deep via 16-bit top-radix
- * partitioning + parallel 3-way multi-key quicksort.
+ * Indexes every distinct active memory's normalized token stream in REVERSED order per document
+ * with a 0-sentinel delimiter, full-length suffix-sorted in linear O(N) time via integer-alphabet
+ * SA-IS (Nong-Zhang-Chan) after order-preserving coordinate compression.
  *
  * Because each document's tokens are reversed, a single monotonic interval-narrowing binary
  * search starting from query position pos yields exact corpus counts and matching memory IDs for:
  *   k = 2: Bigram   B_pos = (t_{pos-1}, t_pos)
  *   k = 3: Trigram  T_pos = (t_{pos-2}, t_{pos-1}, t_pos)
  *   k = 4: Quadgram Q_pos = (t_{pos-3}, t_{pos-2}, t_{pos-1}, t_pos)
- *   k = k*: Dynamic Infini-gram I_pos = (t_{pos-k*+1}, ..., t_pos) up to 32 tokens deep.
+ *   k = k*: Unbounded Dynamic Infini-gram I_pos = (t_{pos-k*+1}, ..., t_pos) of arbitrary length.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,161 +65,248 @@ static inline uint64_t align64(uint64_t v)
 
 static inline uint32_t tok_at(const uint32_t *tok, uint32_t n_tok, uint32_t pos, uint32_t depth)
 {
-    uint32_t idx = pos + depth;
-    return (idx < n_tok) ? tok[idx] : 0u;
+    uint64_t idx = (uint64_t)pos + (uint64_t)depth;
+    return (idx < (uint64_t)n_tok) ? tok[idx] : 0u;
 }
 
-static int cmp_suffix_bounded(const uint32_t *tok, uint32_t n_tok, uint32_t a, uint32_t b,
-                              uint32_t start_d)
+/* ---- Linear-time O(N) full-length SA-IS over uint32_t integer alphabet ---------------- */
+
+#define SAIS_EMPTY UINT32_MAX
+
+static inline int sais_tget(const uint8_t *t, uint32_t i)
 {
-    for (uint32_t d = start_d; d < ART_INFINI_MAX_LEN; ++d) {
-        uint32_t va = tok_at(tok, n_tok, a, d);
-        uint32_t vb = tok_at(tok, n_tok, b, d);
-        if (va != vb)
-            return va < vb ? -1 : 1;
-        if (va == 0u)
-            break;
+    return (t[i >> 3] >> (i & 7u)) & 1;
+}
+
+static inline void sais_tset(uint8_t *t, uint32_t i, int v)
+{
+    uint8_t m = (uint8_t)(1u << (i & 7u));
+    if (v)
+        t[i >> 3] |= m;
+    else
+        t[i >> 3] &= (uint8_t)~m;
+}
+
+static inline int sais_is_lms(const uint8_t *t, uint32_t i)
+{
+    return i > 0u && sais_tget(t, i) && !sais_tget(t, i - 1u);
+}
+
+static void sais_get_buckets(const uint32_t *s, uint32_t n, uint32_t *bkt, uint32_t k, int end)
+{
+    memset(bkt, 0, (size_t)k * sizeof *bkt);
+    for (uint32_t i = 0; i < n; ++i)
+        bkt[s[i]]++;
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        sum += bkt[i];
+        bkt[i] = end ? sum : (sum - bkt[i]);
     }
-    return a < b ? -1 : (a > b ? 1 : 0);
 }
 
-static void insertion_sort_suffix(const uint32_t *tok, uint32_t n_tok, uint32_t *sa, size_t n,
-                                  uint32_t d)
+static void sais_induce(const uint8_t *t, uint32_t *sa, const uint32_t *s, uint32_t *bkt,
+                        uint32_t n, uint32_t k)
 {
-    for (size_t i = 1; i < n; ++i) {
-        uint32_t key = sa[i];
-        size_t j = i;
-        while (j > 0 && cmp_suffix_bounded(tok, n_tok, key, sa[j - 1u], d) < 0) {
-            sa[j] = sa[j - 1u];
-            --j;
+    sais_get_buckets(s, n, bkt, k, 0);
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t p = sa[i];
+        if (p != SAIS_EMPTY && p > 0u) {
+            uint32_t j = p - 1u;
+            if (!sais_tget(t, j))
+                sa[bkt[s[j]]++] = j;
         }
-        sa[j] = key;
+    }
+    sais_get_buckets(s, n, bkt, k, 1);
+    for (uint32_t i = n; i-- > 0u;) {
+        uint32_t p = sa[i];
+        if (p != SAIS_EMPTY && p > 0u) {
+            uint32_t j = p - 1u;
+            if (sais_tget(t, j))
+                sa[--bkt[s[j]]] = j;
+        }
     }
 }
 
-typedef struct mkqs_frame {
-    uint32_t *a;
-    size_t n;
-    uint32_t d;
-} mkqs_frame;
-
-/* Iterative 3-way multi-key quicksort bounded at depth ART_INFINI_MAX_LEN (zero recursion blowup) */
-static void mkqs_suffix(const uint32_t *tok, uint32_t n_tok, uint32_t *sa, size_t n,
-                        uint32_t init_d)
+/* S[0..n-1] has alphabet [0..K-1] with unique smallest sentinel S[n-1] == 0. */
+static int sais_core(const uint32_t *s, uint32_t *sa, uint32_t n, uint32_t k)
 {
-    mkqs_frame stk[128];
-    size_t sp = 0;
-    stk[sp++] = (mkqs_frame){sa, n, init_d};
+    if (n == 0u)
+        return 1;
+    if (n == 1u) {
+        sa[0] = 0u;
+        return 1;
+    }
+    if (n == 2u) {
+        if (s[0] < s[1]) {
+            sa[0] = 0u;
+            sa[1] = 1u;
+        } else {
+            sa[0] = 1u;
+            sa[1] = 0u;
+        }
+        return 1;
+    }
 
-    while (sp > 0) {
-        mkqs_frame f = stk[--sp];
-        uint32_t *a = f.a;
-        size_t len = f.n;
-        uint32_t d = f.d;
+    uint8_t *t = calloc(((size_t)n + 7u) >> 3, 1u);
+    uint32_t *bkt = malloc((size_t)k * sizeof *bkt);
+    if (!t || !bkt) {
+        free(t);
+        free(bkt);
+        return 0;
+    }
 
-        while (len > 16u && d < ART_INFINI_MAX_LEN) {
-            /* Median-of-3 pivot on key at depth d */
-            size_t mid = len >> 1;
-            uint32_t v0 = tok_at(tok, n_tok, a[0], d);
-            uint32_t vm = tok_at(tok, n_tok, a[mid], d);
-            uint32_t v1 = tok_at(tok, n_tok, a[len - 1u], d);
-            size_t pidx = mid;
-            if ((v0 <= vm && vm <= v1) || (v1 <= vm && vm <= v0))
-                pidx = mid;
-            else if ((vm <= v0 && v0 <= v1) || (v1 <= v0 && v0 <= vm))
-                pidx = 0;
-            else
-                pidx = len - 1u;
+    /* Classify S-type (1) vs L-type (0) right-to-left */
+    sais_tset(t, n - 1u, 1);
+    sais_tset(t, n - 2u, 0);
+    for (uint32_t i = n - 2u; i-- > 0u;) {
+        int st = (s[i] < s[i + 1u]) || (s[i] == s[i + 1u] && sais_tget(t, i + 1u));
+        sais_tset(t, i, st);
+    }
 
-            uint32_t tmp = a[0];
-            a[0] = a[pidx];
-            a[pidx] = tmp;
-            uint32_t piv = tok_at(tok, n_tok, a[0], d);
+    /* Stage 1: induced sort of LMS substrings */
+    for (uint32_t i = 0; i < n; ++i)
+        sa[i] = SAIS_EMPTY;
+    sais_get_buckets(s, n, bkt, k, 1);
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (sais_is_lms(t, i))
+            sa[--bkt[s[i]]] = i;
+    }
+    sais_induce(t, sa, s, bkt, n, k);
 
-            /* Dutch National Flag 3-way partition: [0..lt) < piv, [lt..gt] == piv, (gt..len) > piv */
-            size_t lt = 0, i = 1, gt = len - 1u;
-            while (i <= gt) {
-                uint32_t v = tok_at(tok, n_tok, a[i], d);
-                if (v < piv) {
-                    tmp = a[lt];
-                    a[lt] = a[i];
-                    a[i] = tmp;
-                    lt++;
-                    i++;
-                } else if (v > piv) {
-                    tmp = a[i];
-                    a[i] = a[gt];
-                    a[gt] = tmp;
-                    if (gt == 0)
-                        break;
-                    gt--;
-                } else {
-                    i++;
+    /* Stage 2: compact sorted LMS positions into SA[0..n1-1] and name each LMS substring */
+    uint32_t n1 = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (sais_is_lms(t, sa[i]))
+            sa[n1++] = sa[i];
+    }
+    for (uint32_t i = n1; i < n; ++i)
+        sa[i] = SAIS_EMPTY;
+
+    uint32_t name = 0u;
+    uint32_t prev = SAIS_EMPTY;
+    for (uint32_t i = 0; i < n1; ++i) {
+        uint32_t pos = sa[i];
+        if (prev == SAIS_EMPTY) {
+            prev = pos;
+        } else {
+            int diff = 0;
+            for (uint32_t d = 0;; ++d) {
+                if (s[pos + d] != s[prev + d] || sais_tget(t, pos + d) != sais_tget(t, prev + d)) {
+                    diff = 1;
+                    break;
+                }
+                if (d > 0u && (sais_is_lms(t, pos + d) || sais_is_lms(t, prev + d))) {
+                    if (sais_is_lms(t, pos + d) != sais_is_lms(t, prev + d))
+                        diff = 1;
+                    break;
                 }
             }
-
-            size_t n_lo = lt;
-            size_t n_eq = gt + 1u - lt;
-            size_t n_hi = len - (gt + 1u);
-
-            /* Push smaller partitions, loop directly on largest (keeps stack <= O(log N)) */
-            mkqs_frame subs[3];
-            size_t ns = 0;
-            if (n_lo > 1u)
-                subs[ns++] = (mkqs_frame){a, n_lo, d};
-            if (n_eq > 1u && piv != 0u && d + 1u < ART_INFINI_MAX_LEN)
-                subs[ns++] = (mkqs_frame){a + lt, n_eq, d + 1u};
-            if (n_hi > 1u)
-                subs[ns++] = (mkqs_frame){a + gt + 1u, n_hi, d};
-            if (ns == 0) {
-                len = 0;
-                break;
+            if (diff) {
+                name++;
+                prev = pos;
             }
-            /* Pick largest sub-partition for tail loop */
-            size_t best = 0;
-            for (size_t s = 1; s < ns; ++s) {
-                if (subs[s].n > subs[best].n)
-                    best = s;
-            }
-            for (size_t s = 0; s < ns; ++s) {
-                if (s != best && sp < 128u)
-                    stk[sp++] = subs[s];
-            }
-            a = subs[best].a;
-            len = subs[best].n;
-            d = subs[best].d;
         }
-        if (len > 1u && d < ART_INFINI_MAX_LEN)
-            insertion_sort_suffix(tok, n_tok, a, len, d);
+        sa[n1 + (pos >> 1)] = name;
     }
+
+    /* Right-align reduced string S1 into SA[n - n1 .. n - 1] */
+    uint32_t j = n - 1u;
+    for (uint32_t i = n; i-- > n1;) {
+        if (sa[i] != SAIS_EMPTY)
+            sa[j--] = sa[i];
+    }
+    uint32_t *s1 = sa + (n - n1);
+    uint32_t name_cnt = name + 1u;
+
+    /* Stage 3: sort reduced problem */
+    if (name_cnt < n1) {
+        if (!sais_core(s1, sa, n1, name_cnt)) {
+            free(t);
+            free(bkt);
+            return 0;
+        }
+    } else {
+        for (uint32_t i = 0; i < n1; ++i)
+            sa[s1[i]] = i;
+    }
+
+    /* Stage 4: map sorted LMS ranks back to original positions and run final induced sort */
+    j = 0u;
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (sais_is_lms(t, i))
+            s1[j++] = i;
+    }
+    uint32_t *lms = malloc((size_t)n1 * sizeof *lms);
+    if (!lms) {
+        free(t);
+        free(bkt);
+        return 0;
+    }
+    for (uint32_t i = 0; i < n1; ++i)
+        lms[i] = s1[sa[i]];
+    for (uint32_t i = 0; i < n; ++i)
+        sa[i] = SAIS_EMPTY;
+    sais_get_buckets(s, n, bkt, k, 1);
+    for (uint32_t i = n1; i-- > 0u;) {
+        uint32_t p = lms[i];
+        sa[--bkt[s[p]]] = p;
+    }
+    free(lms);
+    sais_induce(t, sa, s, bkt, n, k);
+
+    free(t);
+    free(bkt);
+    return 1;
 }
 
-typedef struct infini_sort_ctx {
-    const uint32_t *tok;
-    uint32_t n_tok;
-    uint32_t *sa;
-    const uint32_t *b_off;
-    _Atomic uint32_t next_b;
-} infini_sort_ctx;
-
-static void *infini_sort_worker(void *arg)
+/* 2-pass 16-bit LSB radix sort for ascending uint32_t token compression */
+static int radix_sort_u32(uint32_t *a, size_t n)
 {
-    infini_sort_ctx *c = (infini_sort_ctx *)arg;
-    for (;;) {
-        uint32_t b0 = atomic_fetch_add_explicit(&c->next_b, 256u, memory_order_relaxed);
-        if (b0 >= 65536u)
-            break;
-        uint32_t b1 = b0 + 256u;
-        if (b1 > 65536u)
-            b1 = 65536u;
-        for (uint32_t b = b0; b < b1; ++b) {
-            uint32_t lo = c->b_off[b];
-            uint32_t hi = c->b_off[b + 1u];
-            if (hi > lo + 1u)
-                mkqs_suffix(c->tok, c->n_tok, c->sa + lo, (size_t)(hi - lo), 0u);
-        }
+    if (n <= 1u)
+        return 1;
+    uint32_t *tmp = malloc(n * sizeof *tmp);
+    uint32_t *cnt = calloc(65536u, sizeof *cnt);
+    if (!tmp || !cnt) {
+        free(tmp);
+        free(cnt);
+        return 0;
     }
-    return NULL;
+    for (size_t i = 0; i < n; ++i)
+        cnt[a[i] & 0xFFFFu]++;
+    uint32_t sum = 0u;
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        uint32_t c = cnt[b];
+        cnt[b] = sum;
+        sum += c;
+    }
+    for (size_t i = 0; i < n; ++i)
+        tmp[cnt[a[i] & 0xFFFFu]++] = a[i];
+
+    memset(cnt, 0, 65536u * sizeof *cnt);
+    for (size_t i = 0; i < n; ++i)
+        cnt[tmp[i] >> 16]++;
+    sum = 0u;
+    for (uint32_t b = 0; b < 65536u; ++b) {
+        uint32_t c = cnt[b];
+        cnt[b] = sum;
+        sum += c;
+    }
+    for (size_t i = 0; i < n; ++i)
+        a[cnt[tmp[i] >> 16]++] = tmp[i];
+
+    free(tmp);
+    free(cnt);
+    return 1;
+}
+
+static inline uint32_t u32_mix(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
 }
 
 static const art_infini_hdr *infini_hdr_locked(const art_db *db)
@@ -226,7 +314,7 @@ static const art_infini_hdr *infini_hdr_locked(const art_db *db)
     if (!db || !db->infini.ptr || db->infini.map_len < sizeof(art_infini_hdr))
         return NULL;
     const art_infini_hdr *h = (const art_infini_hdr *)db->infini.ptr;
-    if (memcmp(h->magic, ART_INFINI_MAGIC, 8) != 0 || h->version != 1u || h->n_tokens == 0 ||
+    if (memcmp(h->magic, ART_INFINI_MAGIC, 8) != 0 || h->version != 2u || h->n_tokens == 0 ||
         h->n_docs == 0)
         return NULL;
     uint64_t e1 = h->tok_off + h->n_tokens * sizeof(uint32_t);
@@ -285,7 +373,10 @@ static int corpus_collect(art_db *db, uint64_t slot_lo, uint64_t slot_hi, infini
 
     uint32_t *doc_buf = NULL;
     size_t doc_buf_cap = 0;
-    int oom = 0;
+    /* Content-hash dedup of identical token streams within this corpus build (FNV-1a 64) */
+    size_t dh_cap = 1024u, dh_n = 0u;
+    uint64_t *dh_tab = calloc(dh_cap, sizeof *dh_tab);
+    int oom = !dh_tab;
     for (uint64_t s = slot_lo; s < slot_hi && !oom; ++s) {
         if (mh[s].state != XKSM_STATE_ACTIVE || mh[s].id <= 0 || mh[s].text_len == 0)
             continue;
@@ -322,6 +413,49 @@ static int corpus_collect(art_db *db, uint64_t slot_lo, uint64_t slot_hi, infini
         }
         if (oom || dn == 0)
             continue;
+
+        /* Skip duplicate token-identical documents (avoids redundant suffix array bloat) */
+        uint64_t dh = 14695981039346656037ull ^ (uint64_t)dn;
+        for (size_t k = 0; k < dn; ++k) {
+            dh ^= (uint64_t)doc_buf[k];
+            dh *= 1099511628211ull;
+        }
+        if (dh == 0ull)
+            dh = 1ull;
+        if (dh_n * 2u >= dh_cap) {
+            size_t ncap = dh_cap * 2u;
+            uint64_t *ntab = calloc(ncap, sizeof *ntab);
+            if (!ntab) {
+                oom = 1;
+                break;
+            }
+            size_t nmask = ncap - 1u;
+            for (size_t k = 0; k < dh_cap; ++k) {
+                if (dh_tab[k]) {
+                    size_t sl = (size_t)dh_tab[k] & nmask;
+                    while (ntab[sl])
+                        sl = (sl + 1u) & nmask;
+                    ntab[sl] = dh_tab[k];
+                }
+            }
+            free(dh_tab);
+            dh_tab = ntab;
+            dh_cap = ncap;
+        }
+        size_t dmask = dh_cap - 1u;
+        size_t dsl = (size_t)dh & dmask;
+        int is_dup = 0;
+        while (dh_tab[dsl]) {
+            if (dh_tab[dsl] == dh) {
+                is_dup = 1;
+                break;
+            }
+            dsl = (dsl + 1u) & dmask;
+        }
+        if (is_dup)
+            continue;
+        dh_tab[dsl] = dh;
+        dh_n++;
         /* Guard uint32_t offset range (up to 4B tokens) */
         if ((uint64_t)c->tok_n + (uint64_t)dn + 2ull >= (uint64_t)UINT32_MAX)
             break;
@@ -367,6 +501,7 @@ static int corpus_collect(art_db *db, uint64_t slot_lo, uint64_t slot_hi, infini
         c->tok[c->tok_n++] = 0u; /* document boundary sentinel */
     }
     free(doc_buf);
+    free(dh_tab);
     if (oom) {
         corpus_free(c);
         return 0;
@@ -375,58 +510,130 @@ static int corpus_collect(art_db *db, uint64_t slot_lo, uint64_t slot_hi, infini
     return 1;
 }
 
-/* Suffix array of c bounded at ART_INFINI_MAX_LEN: 16-bit top-radix bucket scatter, then 3-way
- * multi-key quicksort per bucket (up to 16 threads when allowed and the corpus is large).
- * Returns NULL on allocation failure or an empty corpus. */
+/* Unbounded full-length suffix array of c via order-preserving coordinate compression + SA-IS.
+ * Time: linear O(N) regardless of repeat depth. Returns NULL on allocation failure or empty. */
 static uint32_t *corpus_sort(const infini_corpus *c, int allow_threads)
 {
+    (void)allow_threads;
     size_t tok_n = c->tok_n;
-    if (tok_n == 0)
+    if (tok_n == 0 || tok_n >= (size_t)UINT32_MAX - 2u)
         return NULL;
-    uint32_t *sa = malloc(tok_n * sizeof *sa);
-    uint32_t *b_off = calloc(65537u, sizeof *b_off);
-    uint32_t *b_cur = malloc(65536u * sizeof *b_cur);
-    if (!sa || !b_off || !b_cur) {
-        free(sa);
-        free(b_off);
-        free(b_cur);
-        return NULL;
-    }
-    for (size_t i = 0; i < tok_n; ++i)
-        b_off[(c->tok[i] >> 16) + 1u]++;
-    for (uint32_t b = 1u; b <= 65536u; ++b)
-        b_off[b] += b_off[b - 1u];
-    memcpy(b_cur, b_off, 65536u * sizeof *b_cur);
-    for (size_t i = 0; i < tok_n; ++i) {
-        uint32_t bk = c->tok[i] >> 16;
-        sa[b_cur[bk]++] = (uint32_t)i;
-    }
-    free(b_cur);
 
-    infini_sort_ctx sctx = {
-        .tok = c->tok,
-        .n_tok = (uint32_t)tok_n,
-        .sa = sa,
-        .b_off = b_off,
-        .next_b = 0u,
-    };
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    int nth = (allow_threads && tok_n >= 65536u && ncpu > 1) ? (int)(ncpu > 16 ? 16 : ncpu) : 1;
-    if (nth <= 1) {
-        infini_sort_worker(&sctx);
-    } else {
-        pthread_t th[16];
-        int spawned = 0;
-        for (int t = 0; t < nth; ++t) {
-            if (pthread_create(&th[spawned], NULL, infini_sort_worker, &sctx) == 0)
-                spawned++;
-        }
-        if (spawned == 0)
-            infini_sort_worker(&sctx);
-        for (int t = 0; t < spawned; ++t)
-            pthread_join(th[t], NULL);
+    /* 1. Extract unique non-zero uint32_t token IDs via open-addressing hash table */
+    size_t hcap = 1024u;
+    while (hcap < 65536u && hcap < tok_n)
+        hcap <<= 1;
+    uint32_t *ht_k = calloc(hcap, sizeof *ht_k);
+    uint32_t *ht_v = NULL;
+    uint32_t *uniq = malloc(hcap * sizeof *uniq);
+    size_t ucap = hcap, nu = 0;
+    if (!ht_k || !uniq) {
+        free(ht_k);
+        free(uniq);
+        return NULL;
     }
-    free(b_off);
+    for (size_t i = 0; i < tok_n; ++i) {
+        uint32_t v = c->tok[i];
+        if (v == 0u)
+            continue;
+        if (nu * 2u >= hcap) {
+            size_t ncap = hcap * 2u;
+            uint32_t *nk = calloc(ncap, sizeof *nk);
+            if (!nk) {
+                free(ht_k);
+                free(uniq);
+                return NULL;
+            }
+            size_t nmask = ncap - 1u;
+            for (size_t s = 0; s < hcap; ++s) {
+                if (ht_k[s]) {
+                    size_t sl = u32_mix(ht_k[s]) & nmask;
+                    while (nk[sl])
+                        sl = (sl + 1u) & nmask;
+                    nk[sl] = ht_k[s];
+                }
+            }
+            free(ht_k);
+            ht_k = nk;
+            hcap = ncap;
+        }
+        size_t mask = hcap - 1u;
+        size_t sl = u32_mix(v) & mask;
+        while (ht_k[sl] && ht_k[sl] != v)
+            sl = (sl + 1u) & mask;
+        if (!ht_k[sl]) {
+            ht_k[sl] = v;
+            if (nu == ucap) {
+                size_t nc = ucap * 2u;
+                uint32_t *nu_p = realloc(uniq, nc * sizeof *nu_p);
+                if (!nu_p) {
+                    free(ht_k);
+                    free(uniq);
+                    return NULL;
+                }
+                uniq = nu_p;
+                ucap = nc;
+            }
+            uniq[nu++] = v;
+        }
+    }
+
+    /* 2. Sort distinct token IDs ascending (order-preserving for binary search on raw tok[]) */
+    if (!radix_sort_u32(uniq, nu)) {
+        free(ht_k);
+        free(uniq);
+        return NULL;
+    }
+    ht_v = calloc(hcap, sizeof *ht_v);
+    if (!ht_v) {
+        free(ht_k);
+        free(uniq);
+        return NULL;
+    }
+    size_t mask = hcap - 1u;
+    for (size_t i = 0; i < nu; ++i) {
+        uint32_t v = uniq[i];
+        size_t sl = u32_mix(v) & mask;
+        while (ht_k[sl] != v)
+            sl = (sl + 1u) & mask;
+        ht_v[sl] = (uint32_t)(i + 2u); /* 0 = unique end sentinel, 1 = doc separator 0u, 2..nu+1 */
+    }
+    free(uniq);
+
+    /* 3. Compress corpus into dense alphabet T[0..tok_n] with unique sentinel T[tok_n] = 0 */
+    uint32_t *T = malloc((tok_n + 1u) * sizeof *T);
+    uint32_t *sa = malloc((tok_n + 1u) * sizeof *sa);
+    if (!T || !sa) {
+        free(ht_k);
+        free(ht_v);
+        free(T);
+        free(sa);
+        return NULL;
+    }
+    for (size_t i = 0; i < tok_n; ++i) {
+        uint32_t v = c->tok[i];
+        if (v == 0u) {
+            T[i] = 1u;
+        } else {
+            size_t sl = u32_mix(v) & mask;
+            while (ht_k[sl] != v)
+                sl = (sl + 1u) & mask;
+            T[i] = ht_v[sl];
+        }
+    }
+    T[tok_n] = 0u;
+    free(ht_k);
+    free(ht_v);
+
+    /* 4. Linear-time SA-IS over T[0..tok_n] */
+    int ok = sais_core(T, sa, (uint32_t)(tok_n + 1u), (uint32_t)(nu + 2u));
+    free(T);
+    if (!ok) {
+        free(sa);
+        return NULL;
+    }
+    /* Drop SA[0] == tok_n (the synthetic sentinel suffix) */
+    memmove(sa, sa + 1u, tok_n * sizeof *sa);
     return sa;
 }
 
@@ -440,8 +647,9 @@ xksm_status art_infini_build(art_db *db)
     /* Snapshot active memories under read lock into a flat reversed-token corpus */
     (void)art_refresh(db);
     pthread_rwlock_rdlock(&db->rwlock);
+    uint64_t snap_slots = db->sb.mem_slot_count;
     infini_corpus c;
-    int collected = corpus_collect(db, 0, db->sb.mem_slot_count, &c);
+    int collected = corpus_collect(db, 0, snap_slots, &c);
     pthread_rwlock_unlock(&db->rwlock);
     if (!collected)
         return XKSM_ENOMEM;
@@ -467,8 +675,8 @@ xksm_status art_infini_build(art_db *db)
     art_infini_hdr hdr;
     memset(&hdr, 0, sizeof hdr);
     memcpy(hdr.magic, ART_INFINI_MAGIC, 8);
-    hdr.version = 1u;
-    hdr.max_match_cap = ART_INFINI_MAX_LEN;
+    hdr.version = 2u;
+    hdr.max_match_cap = 0u; /* unbounded full-length SA-IS */
     hdr.n_tokens = (uint64_t)tok_n;
     hdr.n_docs = (uint64_t)doc_n;
     hdr.tok_off = tok_off;
@@ -476,6 +684,7 @@ xksm_status art_infini_build(art_db *db)
     hdr.doc_starts_off = ds_off;
     hdr.doc_ids_off = di_off;
     hdr.doc_ts_off = dt_off;
+    hdr.indexed_slots = snap_slots;
 
     char p[4200], tmp_p[4264];
     int n1 = snprintf(p, sizeof p, "%s/infini.idx", db->dir);
@@ -521,7 +730,8 @@ xksm_status art_infini_build(art_db *db)
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         db->infini.fd = fd;
-        (void)art__remap(&db->infini, 0, 0);
+        if (art__remap(&db->infini, 0, 0) && db->infini.ptr && db->infini.map_len > 0)
+            (void)posix_madvise(db->infini.ptr, db->infini.map_len, POSIX_MADV_RANDOM);
     }
     if (need_lock)
         pthread_rwlock_unlock(&db->rwlock);
@@ -588,17 +798,19 @@ static const struct art_infini_tail *tail_locked(art_db *db, const art_infini_hd
 {
     int64_t main_last = 0;
     uint64_t main_tokens = 0;
+    uint64_t main_slots = 0;
     if (h) {
         const int64_t *ids = (const int64_t *)((const uint8_t *)db->infini.ptr + h->doc_ids_off);
         main_last = ids[h->n_docs - 1u];
         main_tokens = h->n_tokens;
+        main_slots = h->indexed_slots ? h->indexed_slots : (main_last > 0 ? (uint64_t)main_last : 0ull);
     }
     uint64_t n_slots = db->sb.mem_slot_count;
     struct art_infini_tail *t = db->infini_tail;
     if (!t || t->key_slots != n_slots || t->key_main_last != main_last ||
         t->key_main_tokens != main_tokens) {
         art_infini_tail_free(db);
-        uint64_t lo = main_last > 0 ? (uint64_t)main_last : 0ull; /* first slot with id > main_last */
+        uint64_t lo = main_slots; /* first slot strictly after the infini.idx build snapshot */
         if (n_slots > ART_INFINI_TAIL_MAX_SLOTS && lo < n_slots - ART_INFINI_TAIL_MAX_SLOTS)
             lo = n_slots - ART_INFINI_TAIL_MAX_SLOTS;
         t = calloc(1, sizeof *t);
@@ -653,21 +865,29 @@ static uint64_t locate_doc_idx(const uint32_t *doc_starts, uint64_t n_docs, uint
     return lo;
 }
 
-/* Narrow the suffix interval one token at a time leftwards from pos. Returns the matched depth
- * d; for k < d, [lo_k[k], hi_k[k]) holds every suffix matching the k + 1 tokens ending at pos. */
-static uint32_t view_walk(const infini_view *v, const uint32_t *tok_ids, size_t pos,
-                          uint32_t max_order, uint64_t *lo_k, uint64_t *hi_k)
+typedef struct walk_res {
+    uint32_t depth;
+    uint64_t best_lo, best_hi;     /* interval at depth (0, 0 if depth == 0) */
+    uint64_t ord_lo[4], ord_hi[4]; /* intervals for orders 1..4 (index k = order - 1) */
+} walk_res;
+
+/* Narrow the suffix interval one token at a time leftwards from pos without any stack depth cap.
+ * max_order == 0 means unbounded (up to pos + 1). */
+static void view_walk(const infini_view *v, const uint32_t *tok_ids, size_t pos,
+                      uint32_t max_order, walk_res *res)
 {
+    memset(res, 0, sizeof *res);
     uint64_t lo = 0, hi = v->n_tok;
-    uint32_t n_tok = (uint32_t)v->n_tok, d = 0;
-    for (uint32_t k = 0; k < max_order && (size_t)k <= pos; ++k) {
-        uint32_t want = tok_ids[pos - (size_t)k];
+    uint32_t n_tok = (uint32_t)v->n_tok;
+    for (size_t k = 0; (max_order == 0u || k < (size_t)max_order) && k <= pos; ++k) {
+        uint32_t want = tok_ids[pos - k];
         if (want == 0u)
             break;
+        uint32_t kd = (uint32_t)k;
         uint64_t l = lo, r = hi;
         while (l < r) { /* lower bound: first suffix whose token k is >= want */
             uint64_t m = l + ((r - l) >> 1);
-            if (tok_at(v->tok, n_tok, v->sa[m], k) < want)
+            if (tok_at(v->tok, n_tok, v->sa[m], kd) < want)
                 l = m + 1ull;
             else
                 r = m;
@@ -676,18 +896,23 @@ static uint32_t view_walk(const infini_view *v, const uint32_t *tok_ids, size_t 
         r = hi;
         while (l < r) { /* upper bound: first suffix whose token k is > want */
             uint64_t m = l + ((r - l) >> 1);
-            if (tok_at(v->tok, n_tok, v->sa[m], k) <= want)
+            if (tok_at(v->tok, n_tok, v->sa[m], kd) <= want)
                 l = m + 1ull;
             else
                 r = m;
         }
         if (nlo >= l)
             break;
-        lo = lo_k[k] = nlo;
-        hi = hi_k[k] = l;
-        d = k + 1u;
+        lo = nlo;
+        hi = l;
+        if (k < 4u) {
+            res->ord_lo[k] = lo;
+            res->ord_hi[k] = hi;
+        }
+        res->best_lo = lo;
+        res->best_hi = hi;
+        res->depth = (uint32_t)(k + 1u);
     }
-    return d;
 }
 
 /* Append up to max_out distinct memory ids from suffixes [lo, hi) to ids[0..n), sampling with
@@ -730,8 +955,6 @@ int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
     if (!db || !tok_ids || !out || pos >= ntoks)
         return 0;
     memset(out, 0, sizeof *out);
-    if (max_order == 0 || max_order > ART_INFINI_MAX_LEN)
-        max_order = ART_INFINI_MAX_LEN;
 
     int need_lock = !art__owns_txn(db);
     if (need_lock) {
@@ -762,20 +985,20 @@ int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
                                     h->n_docs};
     }
 
-    uint64_t lo_k[2][ART_INFINI_MAX_LEN], hi_k[2][ART_INFINI_MAX_LEN];
-    uint32_t depth[2] = {0u, 0u}, best = 0;
+    walk_res wr[2];
+    uint32_t best = 0;
     for (uint32_t v = 0; v < nv; ++v) {
-        depth[v] = view_walk(&views[v], tok_ids, pos, max_order, lo_k[v], hi_k[v]);
-        if (depth[v] > best)
-            best = depth[v];
+        view_walk(&views[v], tok_ids, pos, max_order, &wr[v]);
+        if (wr[v].depth > best)
+            best = wr[v].depth;
     }
     if (tail_ix >= 0)
-        out->tail_len = depth[tail_ix];
+        out->tail_len = wr[tail_ix].depth;
     {
         uint64_t uni = 0; /* order 1: exact unigram occurrences over both tiers */
         for (uint32_t v = 0; v < nv; ++v)
-            if (depth[v] >= 1u)
-                uni += hi_k[v][0] - lo_k[v][0];
+            if (wr[v].depth >= 1u)
+                uni += wr[v].ord_hi[0] - wr[v].ord_lo[0];
         out->uni_occ = sat32(uni);
     }
 
@@ -787,29 +1010,29 @@ int art_infini_match(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
         uint64_t occ = 0;
         uint32_t n = 0;
         for (uint32_t v = 0; v < nv; ++v)
-            if (depth[v] >= o)
-                occ += hi_k[v][o - 1u] - lo_k[v][o - 1u];
+            if (wr[v].depth >= o)
+                occ += wr[v].ord_hi[o - 1u] - wr[v].ord_lo[o - 1u];
         if (occ == 0)
             continue;
         for (uint32_t v = 0; v < nv; ++v)
-            if (depth[v] >= o)
-                n = view_docs(&views[v], lo_k[v][o - 1u], hi_k[v][o - 1u], ids_out[o - 2u], NULL,
-                              n, 16u);
+            if (wr[v].depth >= o)
+                n = view_docs(&views[v], wr[v].ord_lo[o - 1u], wr[v].ord_hi[o - 1u],
+                              ids_out[o - 2u], NULL, n, 16u);
         *occ_out[o - 2u] = sat32(occ);
         *nd_out[o - 2u] = n;
     }
 
-    /* Longest dynamic k-gram over both tiers */
+    /* Longest dynamic k-gram over both tiers (unbounded when max_order == 0) */
     if (best >= 2u) {
         uint64_t occ = 0;
         uint32_t n = 0;
         for (uint32_t v = 0; v < nv; ++v)
-            if (depth[v] == best)
-                occ += hi_k[v][best - 1u] - lo_k[v][best - 1u];
+            if (wr[v].depth == best)
+                occ += wr[v].best_hi - wr[v].best_lo;
         for (uint32_t v = 0; v < nv; ++v)
-            if (depth[v] == best)
-                n = view_docs(&views[v], lo_k[v][best - 1u], hi_k[v][best - 1u], out->doc_ids,
-                              out->doc_ts, n, ART_INFINI_MAX_DOCS);
+            if (wr[v].depth == best)
+                n = view_docs(&views[v], wr[v].best_lo, wr[v].best_hi, out->doc_ids, out->doc_ts, n,
+                              ART_INFINI_MAX_DOCS);
         out->matched_len = best;
         out->occurrences = sat32(occ);
         out->n_docs = n;
@@ -885,31 +1108,31 @@ int art_infini_lm_at(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
     for (uint32_t v = 0; v < nv; ++v)
         corpus += views[v].n_tok - views[v].n_docs;
 
-    /* 1. longest context suffix (ending at pos - 1) with a non-zero count */
-    uint64_t clo[2][ART_INFINI_MAX_LEN], chi[2][ART_INFINI_MAX_LEN];
-    uint32_t cdep[2] = {0u, 0u}, L = 0;
+    /* 1. longest context suffix (ending at pos - 1) with a non-zero count (unbounded depth) */
+    walk_res cw[2];
+    memset(cw, 0, sizeof cw);
+    uint32_t L = 0;
     if (pos > 0)
         for (uint32_t v = 0; v < nv; ++v) {
-            cdep[v] = view_walk(&views[v], tok_ids, pos - 1u, ART_INFINI_MAX_LEN - 1u, clo[v],
-                                chi[v]);
-            if (cdep[v] > L)
-                L = cdep[v];
+            view_walk(&views[v], tok_ids, pos - 1u, 0u, &cw[v]);
+            if (cw[v].depth > L)
+                L = cw[v].depth;
         }
     out->eff_n = L + 1u;
 
     /* 2. the context + next token, read leftwards from pos: L + 1 tokens */
-    uint64_t flo[2][ART_INFINI_MAX_LEN], fhi[2][ART_INFINI_MAX_LEN];
     for (uint32_t v = 0; v < nv; ++v) {
-        uint32_t d = view_walk(&views[v], tok_ids, pos, L + 1u, flo[v], fhi[v]);
-        if (d >= L + 1u)
-            out->cnt_next += fhi[v][L] - flo[v][L];
+        walk_res fw;
+        view_walk(&views[v], tok_ids, pos, L + 1u, &fw);
+        if (fw.depth >= L + 1u)
+            out->cnt_next += fw.best_hi - fw.best_lo;
     }
     if (L == 0) {
         out->cnt_ctx = corpus;
     } else {
         for (uint32_t v = 0; v < nv; ++v)
-            if (cdep[v] >= L)
-                out->cnt_ctx += chi[v][L - 1u] - clo[v][L - 1u];
+            if (cw[v].depth == L)
+                out->cnt_ctx += cw[v].best_hi - cw[v].best_lo;
     }
     out->prob = out->cnt_ctx ? (double)out->cnt_next / (double)out->cnt_ctx : 0.0;
 
@@ -919,8 +1142,8 @@ int art_infini_lm_at(art_db *db, const uint32_t *tok_ids, size_t ntoks, size_t p
         lm_next tab[256];
         uint32_t n_tab = 0;
         for (uint32_t v = 0; v < nv; ++v)
-            if (cdep[v] >= L)
-                lm_scan_next(&views[v], clo[v][L - 1u], chi[v][L - 1u], tab, &n_tab);
+            if (cw[v].depth == L)
+                lm_scan_next(&views[v], cw[v].best_lo, cw[v].best_hi, tab, &n_tab);
         for (uint32_t k = 0; k < ART_INFINI_NEXT && k < n_tab; ++k) {
             uint32_t best = k;
             for (uint32_t j = k + 1u; j < n_tab; ++j)

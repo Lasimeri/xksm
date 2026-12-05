@@ -94,6 +94,9 @@ size_t xksm__cache_l3_bytes(const xksm *x);
 size_t xksm__cache_recall_hot(xksm *x, xksm_id *ids, double *scores, size_t cap,
                               uint32_t min_bits);
 
+/* Local loopback HTTP API (src/api/http_server.c). */
+int xksm_http_serve(xksm *x, uint16_t port);
+
 /* The handle's worker pools (core/xksm.c). */
 struct xksm_pool *xksm__pool(xksm *x);
 struct xksm_pool *xksm__pool_embed(xksm *x);

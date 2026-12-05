@@ -369,11 +369,15 @@ pub struct xksm_hook_event {
     pub per_tok_injected: u32,
     pub per_tok_recalled: u32,
     pub kv_delta_skips: u32,
+    pub block_len: u32,
+    pub block_tokens: u32,
+    pub phase: u32,
+    pub block_sha256: [u8; 32],
     pub harness: [c_char; 24],
     pub event: [c_char; 32],
     pub session: [c_char; 64],
     pub query: [c_char; 256],
-    pub payload: [c_char; 1596],
+    pub payload: [c_char; 1552],
 }
 
 #[repr(C)]

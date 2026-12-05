@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "harness.h"
 #include "xksm.h"
+#include "../src/core/internal.h"
+#include "../src/d1/d1_runner.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +42,7 @@ static int usage(FILE *out, int code)
           "       xksm setup [claude|agy|omp|cursor|all]  wire installed agent harness configs\n"
           "agent harnesses (Claude Code, AGY, omp, Cursor; docs/AGENTS_INTEGRATION.md):\n"
           "       xksm hook [--harness H]          Claude Code / AGY / Cursor hook (stdin: hook JSON)\n"
+          "       xksm stream [--harness H] [--session S]  stream stdin tokens -> JSONL per-token n-grams\n"
           "       xksm turn --harness H --session S --role R [--cwd D] [--time-us T] < text\n"
           "       xksm context --harness H [--session S] [--cwd D] [--turn] [--k N] [--chars N]\n"
           "                    [--since T] [--before T] [--recency-days D] [--cross-harness off|project|all]\n"
@@ -481,6 +484,8 @@ int main(int argc, char **argv)
         const char *har = argc >= 4 && !strcmp(argv[2], "--harness") ? argv[3] : NULL;
         if (!strcmp(cmd, "hook"))
             return xksm_cli_hook(har);
+        if (!strcmp(cmd, "stream"))
+            return xksm_cli_stream(argc - 2, argv + 2);
         if (!strcmp(cmd, "mcp"))
             return xksm_cli_mcp(har);
         if (!strcmp(cmd, "turn"))
@@ -753,6 +758,151 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "ngram-recall"))
         return xksm_cli_ngram_recall(argc - 2, argv + 2);
+    if (!strcmp(cmd, "serve")) {
+        uint16_t port = 8765u;
+        const char *store = NULL;
+        for (int i = 2; i < argc; ++i) {
+            if ((!strcmp(argv[i], "--http") || !strcmp(argv[i], "--port")) && i + 1 < argc) {
+                const char *v = argv[++i];
+                const char *colon = strrchr(v, ':');
+                int p = atoi(colon ? colon + 1 : v);
+                if (p > 0 && p <= 65535)
+                    port = (uint16_t)p;
+            } else if (argv[i][0] != '-') {
+                store = argv[i];
+            }
+        }
+        char def_p[4096];
+        if (!store) {
+            if (!xksm_cli_default_store(def_p, sizeof def_p, 0)) {
+                fprintf(stderr, "xksm: cannot locate default store\n");
+                return 1;
+            }
+            store = def_p;
+        }
+        if (open_or_report(store, &x))
+            return 1;
+        int rc = xksm_http_serve(x, port);
+        xksm_close(x);
+        return rc != 0 ? 1 : 0;
+    }
+    if (!strcmp(cmd, "d1-decide") && argc >= 5) {
+        const char *mpath = argv[2], *state = argv[3], *q = argv[4];
+        d1_model *dm = NULL;
+        d1_tok *dt = NULL;
+        if (d1_open(mpath, &dm) != 0 || d1_tok_open(dm, &dt) != 0) {
+            fprintf(stderr, "xksm: cannot load BF16 d1 model %s\n", mpath);
+            d1_tok_close(dt);
+            d1_close(dm);
+            return 1;
+        }
+        float py = 0.0f;
+        int rc = d1_decide_noul(dm, dt, state, q, &py, 8);
+        d1_tok_close(dt);
+        d1_close(dm);
+        if (rc != 0)
+            return 1;
+        printf("{\"type\":\"noul\",\"p_yes\":%.6f,\"decision\":\"%s\",\"simd\":\"%s\"}\n",
+               py, py >= 0.5f ? "yes" : "no", d1_simd_name());
+        return 0;
+    }
+    if (!strcmp(cmd, "d1-worker") && argc >= 3) {
+        /* Background d1 decision worker: evaluates memory relevance/validity for recent memories
+         * and writes model-free d1:corr:<id> weights into KV so query-time recall stays model-free. */
+        const char *mpath = argv[2];
+        const char *query = (argc >= 4) ? argv[3] : "architecture cache memory";
+        int limit = (argc >= 5) ? atoi(argv[4]) : 16;
+        const char *inst = (argc >= 6)
+                               ? argv[5]
+                               : "Is this text substantive technical explanation or knowledge worth recalling, "
+                                 "rather than a raw compiler log, ls file listing, or tool status wrapper?";
+        if (limit < 1) limit = 1;
+        if (limit > 64) limit = 64;
+        char def_p[4096];
+        if (!xksm_cli_default_store(def_p, sizeof def_p, 0) || open_or_report(def_p, &x))
+            return 1;
+        d1_model *dm = NULL;
+        d1_tok *dt = NULL;
+        if (d1_open(mpath, &dm) != 0 || d1_tok_open(dm, &dt) != 0) {
+            fprintf(stderr, "xksm: cannot load BF16 d1 model %s\n", mpath);
+            d1_tok_close(dt);
+            d1_close(dm);
+            xksm_close(x);
+            return 1;
+        }
+        size_t scored = 0;
+        /* Phase 0.8 F2: drain async per-hook correction queues (<harness>:d1_correct_q) first */
+        {
+            static const char *const q_harnesses[] = {"claude-code", "agy", "omp", "codex", "cursor"};
+            typedef struct d1_corr_item {
+                int64_t mem_id;
+                char query[192];
+            } d1_corr_item;
+            d1_corr_item qbuf[64];
+            for (size_t hi = 0; hi < sizeof q_harnesses / sizeof q_harnesses[0] && scored < (size_t)limit;
+                 ++hi) {
+                char qk[128];
+                snprintf(qk, sizeof qk, "%s:d1_correct_q", q_harnesses[hi]);
+                size_t got = 0;
+                if (xksm_kv_get(x, qk, qbuf, sizeof qbuf, &got) != XKSM_OK || got < sizeof qbuf[0] ||
+                    got > sizeof qbuf)
+                    continue;
+                size_t qn = got / sizeof qbuf[0], qi = 0;
+                for (; qi < qn && scored < (size_t)limit; ++qi) {
+                    xksm_memory m;
+                    if (xksm_memory_get(x, qbuf[qi].mem_id, &m) != XKSM_OK)
+                        continue;
+                    char state[1024];
+                    size_t sl = m.text_len < sizeof state - 1u ? m.text_len : sizeof state - 1u;
+                    memcpy(state, m.text, sl);
+                    state[sl] = '\0';
+                    float py = 0.5f;
+                    if (d1_decide_noul(dm, dt, state, inst, &py, 8) == 0) {
+                        char ck[48];
+                        snprintf(ck, sizeof ck, "d1:corr:%lld", (long long)m.id);
+                        (void)xksm_kv_put(x, ck, &py, sizeof py);
+                        printf("d1-worker [queue:%s] id=%lld p_yes=%.4f\n", q_harnesses[hi],
+                               (long long)m.id, py);
+                        ++scored;
+                    }
+                    xksm_memory_free(&m);
+                }
+                if (qi >= qn)
+                    (void)xksm_kv_delete(x, qk);
+                else if (qi > 0)
+                    (void)xksm_kv_put(x, qk, qbuf + qi, (qn - qi) * sizeof qbuf[0]);
+            }
+        }
+        xksm_hybrid_opts ho = {0};
+        ho.limit = (size_t)limit;
+        xksm_hybrid_result hr = {0};
+        if (scored < (size_t)limit && xksm_semantic_recall(x, query, NULL, &ho, &hr) == XKSM_OK) {
+            for (size_t i = 0; i < hr.count && scored < (size_t)limit; ++i) {
+                xksm_memory m;
+                if (xksm_memory_get(x, hr.hits[i].id, &m) != XKSM_OK)
+                    continue;
+                char state[1024];
+                size_t sl = m.text_len < sizeof state - 1u ? m.text_len : sizeof state - 1u;
+                memcpy(state, m.text, sl);
+                state[sl] = '\0';
+                float py = 0.5f;
+                if (d1_decide_noul(dm, dt, state, inst, &py, 8) == 0) {
+                    char ck[48];
+                    snprintf(ck, sizeof ck, "d1:corr:%lld", (long long)m.id);
+                    (void)xksm_kv_put(x, ck, &py, sizeof py);
+                    printf("d1-worker id=%lld p_yes=%.4f\n", (long long)m.id, py);
+                    ++scored;
+                }
+                xksm_memory_free(&m);
+            }
+            xksm_hybrid_free(&hr);
+        }
+        printf("d1-worker: scored %zu memories (simd=%s)\n", scored, d1_simd_name());
+        d1_tok_close(dt);
+        d1_close(dm);
+        xksm_close(x);
+        return 0;
+    }
     if (!strcmp(cmd, "import") && argc >= 4) {
         if (open_or_report(argv[2], &x))
             return 1;

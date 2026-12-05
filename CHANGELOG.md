@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.9.0 - 2026-12-05
+
+**Unbounded Linear-Time SA-IS Infini-Gram Engine (`infini.idx` v2), Full PTECA Cache-Safe Immutable Context Ledger (`omp` + Hook Event v4 + `.ledger` Hash Audit + `xksm stream`), Zero-F16C AVX2+FMA3 BF16 `d1` CPU Decision Runner, Calibrated `d1` Garbage Filter (`T_d1 = 0.72`), Model-Free Adaptive Retrieval Controller, Expanded `4..16 GiB` Q4 Cache Mode, Uncapped Ingest with `65,536`-Token Log-Decay Outbound Injection, and Local Loopback HTTP API.**
+
+### Architecture & Features Since `v0.7.0`
+
+- **Unbounded Linear-Time SA-IS Infini-Gram Suffix Array (`src/artichoke/artichoke_infini.c`, `infini.idx` v2)**:
+  - Replaced depth-32 bounded multi-key quicksort with in-tree linear $O(N)$ integer-alphabet SA-IS (`sais_core`) over 2-pass 16-bit LSB radix coordinate compression.
+  - Added FNV-1a 64 content-hash document deduplication in `corpus_collect` and `indexed_slots` snapshot metadata in v2 `art_infini_hdr` (`max_match_cap = 0`) so deduplicated trailing slots never leak into the live tail tier.
+  - Eliminated `[32]` stack depth arrays in `view_walk`, `art_infini_match`, and `art_infini_lm_at` ($O(1)$ `walk_res` stack frame), replaced fixed 32-token windows with heap-grown rings in `src/retrieval/stream.c` and `cli/harness.c`, and applied `posix_madvise(POSIX_MADV_RANDOM)` to `infini.idx`, `ngrams.f16`, and `mgrams.f16`.
+  - Measured on a 24,000,755-token / 176,269-doc store copy (3 reps): `3.526 / 3.364 / 3.174 s` build (median `3.364 s`), `501.1..502.1 MiB` peak RSS, `187 MiB` v2 `infini.idx`, and `1.13 / 1.15 us` average unbounded NVMe match latency.
+- **PTECA Cache-Safe Immutable Append-Only Context Ledger & Telemetry (`PTECA_CACHE_TODO.md`)**:
+  - `integrations/omp/xks-memory.ts`: persisted per-session immutable context ledger (`$XKSM_HOME/.ledger/omp/<session>.state.json`) re-inserts every frozen `xks-memory` block byte-identically after its anchor message, appends new evidence only at the tail, resets cleanly on `session_compact`, hooks `message_update` deltas to async `PostGen`, and logs hash-only audit lines (zero plaintext) to `$XKSM_HOME/.ledger/omp/<session>.jsonl`. Verified by `tests/omp_ledger.mjs` (CTest `omp_ledger`).
+  - Hook Event v4 (`include/xksm.h`, `tui/src/ffi.rs`, `src/artichoke/artichoke_store.c`): added `block_len`, `block_tokens`, `phase`, and `block_sha256[32]` (`payload[1552]`, struct exact `2048 B` compile-time asserted in C & Rust) with automatic `telemetry.bin` v3->v4 shm upgrade.
+  - Added `xksm stream [--harness H] [--session S]` CLI (`120-180 ns/token` JSONL per committed token), append-only hash-only hook ledger `$XKSM_HOME/.ledger/<harness>/<session>.jsonl`, and AGY `PreInvocation` `ptok_inject` consumption of `PostGen` pending evidence.
+- **Zero-F16C BF16 `d1` Decision Runner & Calibrated Augmentation (`src/d1/`, `cli/main.c`, `cli/harness.c`)**:
+  - Integrated zero-copy GGUF BF16 loader (`d1_gguf.c`), GPT-2 byte-level BPE tokenizer (`d1_tok.c`), 24-layer LFM3 non-causal forward pass (`d1_forward.c`), and weight-stationary AVX2+FMA3 BF16->FP32 shift-convert kernels (`d1_kernels.c`, `431.7 GFLOP/s` 8T GEMM, SSE3 fallback, zero F16C requirement).
+  - Added `xksm d1-decide` and `xksm d1-worker`, calibrated garbage-vs-signal threshold `T_d1 = 0.72` (`XKSM_D1_PTOK_THRESH`, `d1:corr:<id>` model-free KV gate), and async per-hook correction queue (`<harness>:d1_correct_q`, drained by `xksm d1-worker`).
+- **Adaptive Retrieval Controller, Expanded Cache, Uncapped Ingest, & Loopback HTTP API**:
+  - Model-free query feature classifier in `turn_context_eval` adapts short-identifier cosine threshold and n-gram fusion weight while strictly honoring explicit `recall_code=0`.
+  - Expanded Q4/record cache mode (`cache_mode = expanded` / `XKSM_CACHE_MODE=expanded`, dynamic `4..16 GiB` scaling while preserving `256 MiB` default).
+  - Uncapped trace ingest (`XKSM_TRACE_MAX` default `0`, uncapped `tok_sig64`) and `65,536`-token outbound cap with octave exponential decay `2^(-((tok - 8192) / 8192))` above `8,192` tokens.
+  - Local loopback HTTP API (`src/api/http_server.c`, `xksm serve --http 127.0.0.1:PORT`): `/health`, `/stats`, `/recall`, `/search`, `/remember`, `/supersede` (auto-hides old ID), and `as_of` temporal queries.
+- **Concurrency Hardening**:
+  - Fixed ThreadSanitizer-detected data race in `art_simd_detect()` (`src/artichoke/artichoke_simd.c`) by converting `static int cached` to `static _Atomic int cached`.
+  - Verification: Release `32/32` PASS, ASan+UBSan `7/7` PASS, TSan `8/8` PASS, `cargo clippy -- -D warnings` `0` warnings.
+
 ## 0.7.0 - 2026-12-05
 
 **Two-Tier Context-Heuristic Cache (`8 MiB` L3-Hot + `256 MiB` RAM), Q4-All-Memory Recall with Strictly F16 Multi-Order & Infini-Gram N-Grams, Per-Token Augmentation (`xksm_stream_*`), Concurrent Disk N-Gram Retrieval, Post-Quantum ChaCha20-Poly1305 Backups, 5-Harness Dual-Pool Recall, and Inline-Inspector 9-Tab `xksm-tui`.**

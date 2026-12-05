@@ -282,6 +282,101 @@ int main(int argc, char **argv)
     CHECK(h.matched_len == 4 && h.occurrences == 1 && h.tail_len == 4 && h.n_docs == 1 &&
           h.doc_ids[0] == D[ND - 1].id);
 
+    /* Unbounded SA-IS oracle: 96-token identical repeat (>32 cap) differing only at token 97,
+     * plus cross-namespace duplicate doc dedup, plus full suffix-array order verification. */
+    {
+        char rep1[2048] = {0}, rep2[2048] = {0};
+        uint32_t q97[97];
+        size_t o1 = 0, o2 = 0;
+        for (size_t i = 0; i < 96u; ++i) {
+            const char *w = (i & 1u) ? "longrepeat_odd" : "longrepeat_even";
+            o1 += (size_t)snprintf(rep1 + o1, sizeof rep1 - o1, "%s%s", i ? " " : "", w);
+            o2 += (size_t)snprintf(rep2 + o2, sizeof rep2 - o2, "%s%s", i ? " " : "", w);
+            q97[i] = tid(w);
+        }
+        o1 += (size_t)snprintf(rep1 + o1, sizeof rep1 - o1, " omega_end");
+        o2 += (size_t)snprintf(rep2 + o2, sizeof rep2 - o2, " sigma_end");
+        q97[96] = tid("omega_end");
+
+        xksm_memory_in mi1 = {.ns = "rep", .category = XKSM_CAT_SEMANTIC, .text = rep1, .text_len = o1};
+        xksm_memory_in mi2 = {.ns = "rep", .category = XKSM_CAT_SEMANTIC, .text = rep2, .text_len = o2};
+        xksm_memory_in mi_dup = {.ns = "rep-dup", .category = XKSM_CAT_SEMANTIC, .text = rep1, .text_len = o1};
+        xksm_id id1 = 0, id2 = 0, id_dup = 0;
+        CHECK(xksm_memory_add(x, &mi1, &id1) == XKSM_OK);
+        CHECK(xksm_memory_add(x, &mi2, &id2) == XKSM_OK);
+        CHECK(xksm_memory_add(x, &mi_dup, &id_dup) == XKSM_OK);
+        CHECK(art_infini_build(x->art) == XKSM_OK);
+
+        /* Duplicate doc in rep-dup must be deduplicated in corpus_collect */
+        uint64_t nt2 = 0, nd2 = 0;
+        CHECK(art_infini_has(x->art, &nt2, &nd2) == 1);
+        CHECK(nd2 == (uint64_t)(N_MAIN + N_TAIL - 1 + 1 + 2));
+
+        /* Unbounded match > 32 tokens */
+        art_infini_hit hu = {0};
+        CHECK(art_infini_match(x->art, q97, 97u, 96u, 0u, &hu) == 1);
+        CHECK(hu.matched_len == 97u && hu.occurrences == 1u && hu.n_docs == 1u &&
+              hu.doc_ids[0] == id1);
+        CHECK(art_infini_match(x->art, q97, 97u, 95u, 0u, &hu) == 1);
+        CHECK(hu.matched_len == 96u && hu.occurrences == 2u && hu.n_docs == 2u);
+
+        /* Unbounded LM at pos 96: eff_n == 97, cnt_ctx == 2, cnt_next == 1, prob == 0.5 */
+        art_infini_lm lmu = {0};
+        CHECK(art_infini_lm_at(x->art, q97, 97u, 96u, &lmu) == 1);
+        CHECK(lmu.eff_n == 97u && lmu.cnt_ctx == 2u && lmu.cnt_next == 1u &&
+              fabs(lmu.prob - 0.5) < 1e-12);
+
+        /* Verify infini.idx v2 header (max_match_cap == 0) and full SA lexicographical order */
+        char idx_p[4096];
+        snprintf(idx_p, sizeof idx_p, "%s/infini.idx", store);
+        FILE *fp = fopen(idx_p, "rb");
+        CHECK(fp != NULL);
+        if (fp) {
+            uint8_t hbuf[128];
+            CHECK(fread(hbuf, 1, sizeof hbuf, fp) == sizeof hbuf);
+            uint32_t ver = 0, cap = 99;
+            uint64_t n_tok = 0, tok_off = 0, sa_off = 0;
+            memcpy(&ver, hbuf + 8, 4);
+            memcpy(&cap, hbuf + 12, 4);
+            memcpy(&n_tok, hbuf + 16, 8);
+            memcpy(&tok_off, hbuf + 32, 8);
+            memcpy(&sa_off, hbuf + 40, 8);
+            CHECK(ver == 2u && cap == 0u && n_tok == nt2);
+            uint32_t *tok = malloc((size_t)n_tok * sizeof *tok);
+            uint32_t *sa = malloc((size_t)n_tok * sizeof *sa);
+            CHECK(tok && sa);
+            if (tok && sa) {
+                CHECK(fseek(fp, (long)tok_off, SEEK_SET) == 0 &&
+                      fread(tok, sizeof *tok, (size_t)n_tok, fp) == (size_t)n_tok);
+                CHECK(fseek(fp, (long)sa_off, SEEK_SET) == 0 &&
+                      fread(sa, sizeof *sa, (size_t)n_tok, fp) == (size_t)n_tok);
+                for (uint64_t i = 1; i < n_tok; ++i) {
+                    uint32_t a = sa[i - 1u], b = sa[i];
+                    CHECK(a < n_tok && b < n_tok);
+                    int cmp = 0;
+                    for (uint64_t d = 0;; ++d) {
+                        uint64_t ia = (uint64_t)a + d, ib = (uint64_t)b + d;
+                        uint32_t va = ia < n_tok ? tok[ia] : 0u;
+                        uint32_t vb = ib < n_tok ? tok[ib] : 0u;
+                        if (va != vb) {
+                            cmp = va < vb ? -1 : 1;
+                            break;
+                        }
+                        if (ia >= n_tok || ib >= n_tok) {
+                            cmp = (ia >= n_tok) ? -1 : 1;
+                            break;
+                        }
+                    }
+                    CHECK(cmp < 0);
+                    checks++;
+                }
+            }
+            free(tok);
+            free(sa);
+            fclose(fp);
+        }
+    }
+
     xksm_close(x);
     test_remove_db(store);
     printf("test_infini_tail: %zu checks, %zu tail positions (bt %zu), %zu main-only control "

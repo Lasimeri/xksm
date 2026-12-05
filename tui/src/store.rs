@@ -343,7 +343,7 @@ impl Config {
             backup_schedule: cbuf_to_string(&raw.backup_schedule),
             cache_mb: raw.cache_mb,
             l3_buffer_mb: if raw.l3_buffer_mb > 0 { raw.l3_buffer_mb } else { 8 },
-            ngram_residency: if nr == "disk" { "disk".into() } else { "ram".into() },
+            ngram_residency: if nr == "ram" { "ram".into() } else { "disk".into() },
         }
     }
 

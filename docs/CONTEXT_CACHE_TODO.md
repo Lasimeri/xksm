@@ -33,10 +33,13 @@
       Cached-first hot hits (`xksm__cache_recall_hot`) are pulled first and fused
       while `turn_ngram_worker` runs concurrently by default on disk-backed stores
       (`XKSM_PARALLEL_NGRAM=0` to disable). Changed generations force a serial retry.
-- [ ] Use incremental emission only where the receiving harness supports it;
-      otherwise return one merged response at the hook boundary.
-- [x] Default F16 n-gram data to disk mappings and avoid a transient RAM copy at open.
+- [x] Use incremental emission only where the receiving harness supports it (`xksm stream` CLI
+      emits per-token JSONL; `omp` `message_update` feeds incremental spans to `PostGen`);
+      single-response hooks return one merged append-only block at the request boundary.
+- [x] Default F16 n-gram data to disk mappings with `POSIX_MADV_RANDOM` and avoid a transient RAM
+      copy at open.
 - [ ] Verify login index rebuild, recovery, and service status without destructive
       live-store tests.
-- [ ] Add cache accounting, telemetry, cross-process and concurrency tests, then
-      measure warm/cold latency and retrieval quality against the baseline.
+- [ ] Add cache accounting, telemetry, cross-process and concurrency tests (per-handle `test_cache`
+      and `test_concurrency` pass under Release/ASan/TSan; cross-process shared-cache accounting
+      and warm/cold baseline spread remain open).

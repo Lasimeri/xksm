@@ -4,6 +4,7 @@
 #include "artichoke_simd.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -260,9 +261,10 @@ static void art_f16_to_f32_avx2(const uint16_t *src, float *dst, size_t dim)
 
 art_simd_tier art_simd_detect(void)
 {
-    static int cached = -1;
-    if (cached >= 0)
-        return (art_simd_tier)cached;
+    static _Atomic int cached = -1;
+    int c = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (c >= 0)
+        return (art_simd_tier)c;
     art_simd_tier t = ART_SIMD_SCALAR;
 #if ART_X86_64
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
@@ -273,7 +275,7 @@ art_simd_tier art_simd_detect(void)
     else if (__builtin_cpu_supports("sse3"))
         t = ART_SIMD_SSE3;
 #endif
-    cached = (int)t;
+    atomic_store_explicit(&cached, (int)t, memory_order_relaxed);
     return t;
 }
 

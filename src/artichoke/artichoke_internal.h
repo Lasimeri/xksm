@@ -177,8 +177,8 @@ _Static_assert(sizeof(art_mgram_item) == 24, "art_mgram_item must be 24 bytes");
 /* On-disk infini.idx header (128 bytes): compact reversed-token suffix array for dynamic Infini-grams */
 typedef struct art_infini_hdr {
     char magic[8];               /* "ARTINF01" */
-    uint32_t version;            /* 1 */
-    uint32_t max_match_cap;      /* ART_INFINI_MAX_LEN (32) */
+    uint32_t version;            /* 2 (unbounded full-length SA-IS) */
+    uint32_t max_match_cap;      /* 0 = unbounded */
     uint64_t n_tokens;           /* total indexed tokens across active memories */
     uint64_t n_docs;             /* total indexed active memories */
     uint64_t tok_off;            /* uint32_t tok[n_tokens] (reversed per doc, 0 sentinel) */
@@ -186,7 +186,8 @@ typedef struct art_infini_hdr {
     uint64_t doc_starts_off;     /* uint32_t doc_starts[n_docs + 1] */
     uint64_t doc_ids_off;        /* int64_t  doc_ids[n_docs] */
     uint64_t doc_ts_off;         /* int64_t  doc_ts[n_docs] */
-    uint64_t reserved[7];
+    uint64_t indexed_slots;      /* v2: mem_slot_count scanned when building infini.idx */
+    uint64_t reserved[6];
 } art_infini_hdr;
 
 _Static_assert(sizeof(art_infini_hdr) == 128, "art_infini_hdr must be 128 bytes");

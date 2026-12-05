@@ -152,6 +152,25 @@ static void apply_kv(xksm_config *c, const char *k, const char *v)
         c->cache_percent = clamp_int(atoi(v), XKSM_CACHE_PCT_MIN, XKSM_CACHE_PCT_MAX);
     else if (!strcmp(k, "cache_mb"))
         c->cache_mb = clamp_int(atoi(v), 0, 65536);
+    else if (!strcmp(k, "cache_mode")) {
+        if (!strcmp(v, "expanded")) {
+            /* Expanded Q4-KV/record RAM cache: 4 GiB floor, dynamic up to 16 GiB (host RAM / 4). */
+            long pages = sysconf(_SC_PHYS_PAGES), psz = sysconf(_SC_PAGE_SIZE);
+            int target_mb = XKSM_CACHE_EXPANDED_MIN_MB;
+            if (pages > 0 && psz > 0) {
+                uint64_t host_mb = ((uint64_t)pages * (uint64_t)psz) >> 20;
+                int dyn = (int)(host_mb / 4ull);
+                if (dyn > target_mb)
+                    target_mb = dyn;
+            }
+            if (target_mb > XKSM_CACHE_EXPANDED_MAX_MB)
+                target_mb = XKSM_CACHE_EXPANDED_MAX_MB;
+            if (c->cache_mb < XKSM_CACHE_EXPANDED_MIN_MB)
+                c->cache_mb = target_mb;
+            else if (c->cache_mb > XKSM_CACHE_EXPANDED_MAX_MB)
+                c->cache_mb = XKSM_CACHE_EXPANDED_MAX_MB;
+        }
+    }
     else if (!strcmp(k, "l3_buffer_mb"))
         c->l3_buffer_mb = clamp_int(atoi(v), XKSM_L3_MB_MIN, XKSM_L3_MB_MAX);
     else if (!strcmp(k, "ngram_residency")) {
@@ -222,6 +241,7 @@ xksm_status xksm_config_load(xksm_config *cfg)
     if ((e = getenv("XKSM_EMBED_THREADS")) && *e) apply_kv(cfg, "embed_threads", e);
     if ((e = getenv("XKSM_CACHE_PERCENT")) && *e) apply_kv(cfg, "cache_percent", e);
     if ((e = getenv("XKSM_CACHE_MB")) && *e) apply_kv(cfg, "cache_mb", e);
+    if ((e = getenv("XKSM_CACHE_MODE")) && *e) apply_kv(cfg, "cache_mode", e);
     if ((e = getenv("XKSM_L3_MB")) && *e) apply_kv(cfg, "l3_buffer_mb", e);
     if ((e = getenv("XKSM_NGRAM_MODE")) && *e) apply_kv(cfg, "ngram_residency", e);
     if ((e = getenv("XKSM_REBUILD_THRESHOLD")) && *e) apply_kv(cfg, "auto_rebuild_threshold", e);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xks_memory VERSION 0.7.0 LANGUAGES C)
+project(xks_memory VERSION 0.9.0 LANGUAGES C)
 
 # one version: the public header, this project, the TUI crate and the Claude Code plugin must
 # agree, or configuring fails (a release can never ship two version numbers)
@@ -93,6 +93,11 @@ add_library(xksm
   src/semantic/rsvd.c
   src/semantic/semantic.c
   src/semantic/port.c
+  src/d1/d1_gguf.c
+  src/d1/d1_kernels.c
+  src/d1/d1_forward.c
+  src/d1/d1_tok.c
+  src/api/http_server.c
   src/vector/backend.c)
 target_include_directories(xksm
   PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -278,6 +283,11 @@ if(XKSM_TUI)
             --manifest-path ${CMAKE_CURRENT_SOURCE_DIR}/tui/Cargo.toml)
   add_test(NAME xksm-tui COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/xksm-tui.sh
            ${XKSM_TUI_BIN} $<TARGET_FILE:xksm_cli> ${CMAKE_CURRENT_BINARY_DIR}/xksm-tui-scratch)
+endif()
+find_program(NODE_EXE node)
+if(NODE_EXE)
+  add_test(NAME omp_ledger COMMAND ${NODE_EXE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/omp_ledger.mjs
+           $<TARGET_FILE:xksm_cli>)
 endif()
 # tests that may initialize an OpenCL platform: driver-internal allocations are suppressed
 set_property(TEST semantic APPEND PROPERTY ENVIRONMENT

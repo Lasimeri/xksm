@@ -16,17 +16,17 @@ Claude Code messaging and the installed `xksm` (MCP `recall` / `remember`).
 | 01 | Tokenize new suffix | partial: xksm tokenizer (`[a-z0-9_]` runs); provider tokenizer not used |
 | 01 | Multi-order n-gram engine | done: 2/3/4-gram + longest suffix (`infini.idx` + live tail tier, c27208f) |
 | 01 | Rank + serialize | done: RRF + MMR + gates + dynamic budget (`cli/harness.c` turn_context_eval) |
-| 01 | Immutable request ledger | todo (X.1) |
-| 01 | Append-only cache guard | todo (X.2) |
-| 01 | Append new context block | partial: persisted for Claude Code, Codex, omp tool hooks; omp `context` is transient (X.1) |
-| 02 | Stable prefix, variable tail | depends on X.1/X.2; verified by dti-v (D.1) |
-| 03 | Stream observer | partial: omp `message_end` / `turn_end` only; no per-delta stream (X.5) |
-| 03 | Incremental token adapter | todo (X.5) |
-| 03 | Per-token lookup + fusion | partial: `PostGen` runs n-gram recall on whole generated text (X.5) |
-| 03 | Sidecar augmentation | todo (X.6) |
+| 01 | Immutable request ledger | done: `integrations/omp/xks-memory.ts` persisted per-session ledger (X.1, verified by `tests/omp_ledger.mjs`) |
+| 01 | Append-only cache guard | done: frozen blocks re-inserted byte-identically after anchor; new evidence only at tail (X.1/X.2) |
+| 01 | Append new context block | done: Claude Code, Codex, AGY, and omp persisted ledger |
+| 02 | Stable prefix, variable tail | X.1/X.2 verified locally (`tests/omp_ledger.mjs`, 7 calls + restart + compact); external provider verification by dti-v (D.1) |
+| 03 | Stream observer | done: omp `message_update` delta observer + `message_end` / `turn_end` + `xksm stream` CLI (X.5, T.4) |
+| 03 | Incremental token adapter | done: `src/retrieval/stream.c` arbitrary-chunk boundary-safe incremental tokenizer (`test_stream.c`) |
+| 03 | Per-token lookup + fusion | done: `xksm_stream_*` unbounded infini-gram + fused F16 SIMD `art_ctx_step_f16` + `ptok_inject` |
+| 03 | Sidecar augmentation | done: `ptok_collect` / `ptok_pending_put` / `ptok_inject` across Claude Code, omp, Codex, AGY (X.6, T.1-T.3) |
 | 03 | Raw stream -> canonical record | done: every turn stored with exact time and dual hashes |
-| 03 | Pending evidence -> next boundary | partial: `gen_cue` kv feeds the next query; no queued hit list (X.6) |
-| 04 | Cache invariant P_k / S_k / R_k | dti-v verifies; xksm emits the evidence (X.3, X.4) |
+| 03 | Pending evidence -> next boundary | done: `<harness>:ptok_pending:<session>` + `gen_cue` consumed once on next pre-hook (X.6, T.2-T.3) |
+| 04 | Cache invariant P_k / S_k / R_k | xksm emits hash-only `.ledger/<harness>/<session>.jsonl` + Hook Event v4 (X.3, X.4); dti-v verifies externally |
 
 ## xksm (this repo)
 
@@ -34,46 +34,36 @@ Claude Code messaging and the installed `xksm` (MCP `recall` / `remember`).
       matched at once; 92,160 oracle checks, 0 failures (c27208f).
 - [x] X.0b TUI tab 4 hook monitor follows the newest hook (a0f4274).
 Priority order (user decision 2026-12-05 11:25): X.5 first, then X.1, X.2, X.3, X.4, X.6, X.7, X.8, X.9.
-- [ ] X.5 Every generated token augmented in real time (user requirement 2026-12-05 11:23):
-      stream observer on omp `message_update` deltas (and Claude Code / Codex transcript tails),
-      incremental token adapter (retokenize the unstable trailing span, commit stable tokens),
-      per-token 2/3/4/dynamic-n lookup on each committed token, each token's context record
-      (n-gram keys, matched memories, F16 embedding) stored and shown live; hits queued for X.6.
-      Kernels dual-path, both measured against scalar and kept only if faster: AVX2+FMA3
-      (F16C convert + FMA dot / batched suffix compares) and SSE3 (+F16C where present), via the
-      existing runtime CPUID dispatch. Budget: per-token cost below the stream's token interval.
-      Model-visible delivery stays at the next request boundary (provider decoding is closed);
-      decode-time injection would need a llama.cpp change on the rack, only if the user asks.
-- [ ] X.5b Provider-aware n-grams (user requirement 2026-12-05 11:30): per hook, detect the
-      provider and model from the payload/transcript (Claude Code `message.model`, Codex
-      rollout `model`, omp model id, agy), pick its token type (llama.cpp rack: exact BPE via
-      the server's /tokenize, Qwen family; OpenAI: o200k/cl100k BPE; Anthropic: no public
-      tokenizer, so xksm word tokens + byte-level estimate, stated as approximate), and read
-      the context the provider was given (prompt, history, injected blocks). Map provider tokens
-      onto xksm n-grams (span alignment by byte offsets) so recall keys come from the provider's
-      own token boundaries; retrieve against xksm memories and inject the augmentation in the
-      pre-hook of the next request (append-only, X.1). Per-provider token type recorded in
-      telemetry and the hook event.
-- [ ] X.1 omp `context` ledger: each injected block created once, re-inserted byte-identically
-      after its anchor message on every later call; new evidence only at the tail; cleared on
-      compaction; persisted per session so a restart keeps the prefix.
-- [ ] X.2 Every agentic turn gets its own recall block (user decision 2026-12-05): recall runs on
-      every model call and injects what is relevant at that turn, with no once-per-session
-      suppression. Cache safety comes from X.1 alone: earlier blocks stay frozen in place, the
-      new block is appended at the tail. A memory recalled again later appears again in a new
-      tail block; earlier blocks are never moved or rewritten.
-- [ ] X.3 Per-call hash log for dti-v (P.10): `$XKSM_HOME/.ledger/omp/<session>.jsonl`, one line
-      per model call: message digests, chain digest, prefix check, injected block positions,
-      lengths and digests. Hashes only, no text.
-- [ ] X.4 Hook event v4 (P.11): `block_len`, `block_tokens`, `phase`, `block_sha256[32]` after
-      `kv_delta_skips`; payload 1596 -> 1552 B; event stays 2048 B; `tui/src/ffi.rs` mirror.
-- [ ] X.6 Pending-evidence queue: hits from X.5 appended as one new block at the next legal
-      request boundary (tool result or next prompt), deduplicated against the ledger.
-- [ ] X.7 Telemetry + TUI tab 4: tail tier (docs, tokens, build us, hits) and ledger (prefix ok /
-      breaks / reused / new / bytes) rows.
-- [ ] X.8 Tests: node harness replaying omp's emitContext (structuredClone) over many calls,
-      asserting request k is a byte prefix of request k+1; ASan, TSan, Clippy; then install.
-- [ ] X.9 Merge branch `pteca-live-cache` onto `main` (other agents commit there), docs update.
+- [x] X.5 Every generated token augmented in real time (user requirement 2026-12-05 11:23):
+      `src/retrieval/stream.c` incremental token adapter + unbounded infini-gram + dual-path
+      `art_ctx_step_f16` (AVX2+FMA3+F16C, SSE3+F16C, SSE3, scalar, `_Atomic` race-free dispatch),
+      `omp` `message_update` delta observer in `integrations/omp/xks-memory.ts`, and `xksm stream`
+      CLI. Verified by `test_stream` and `cli_harness`.
+- [x] X.5b Provider-aware n-grams: superseded 2026-12-05 11:35 by unified `[a-z0-9_]` per-token
+      heuristics (see section below).
+- [x] X.1 omp `context` ledger: implemented in `integrations/omp/xks-memory.ts` (`$XKSM_HOME/.ledger/omp/<session>.state.json`);
+      each injected block created once, re-inserted byte-identically after its anchor message on
+      every later call; new evidence only at the tail; cleared on `session_compact`; survives
+      restarts. Verified by `tests/omp_ledger.mjs`.
+- [x] X.2 Every agentic turn gets its own recall block: default `turn_recall_cooldown = 0` in
+      `cli/harness.c`; cache safety enforced by X.1 frozen anchors + tail append.
+- [x] X.3 Per-call hash log for dti-v (P.10): `$XKSM_HOME/.ledger/<harness>/<session>.jsonl`
+      emitted by both `integrations/omp/xks-memory.ts` (message digests, chain digest, `prefix_ok`,
+      block positions/lengths/digests) and `cli/harness.c` (`ledger_append_hook`). Hashes only,
+      zero plaintext (verified in `tests/omp_ledger.mjs` and `tests/cli_harness.sh`).
+- [x] X.4 Hook event v4 (P.11): `block_len`, `block_tokens`, `phase`, `block_sha256[32]` added
+      after `kv_delta_skips` in `include/xksm.h` and `tui/src/ffi.rs`; `payload` `1596 -> 1552 B`;
+      struct remains `2048 B` (compile-time asserted in C & Rust); `telemetry.bin` auto-upgrades
+      to v4 cleanly in `src/artichoke/artichoke_store.c`.
+- [x] X.6 Pending-evidence queue: `ptok_pending_put` / `ptok_pending_take` (`<harness>:ptok_pending:<session>`)
+      wired across Claude Code, omp, Codex, and AGY (`PreInvocation` + `PostGen` + `Stop`).
+- [x] X.7 Telemetry + TUI tab 4: `infini_tail_*` and `pteca_kv_ledger_*` wired in `xksm_telemetry`
+      and displayed in `tui/src/main.rs` Tab 4 (`0` Rust warnings, `cargo clippy -- -D warnings` clean).
+- [x] X.8 Tests: `tests/omp_ledger.mjs` replays `structuredClone` over 7 calls + restart +
+      compaction reset (CTest `omp_ledger` PASS); Release `32/32`, ASan+UBSan `7/7`, TSan `8/8`,
+      Clippy `0` warnings.
+- [ ] X.9 Merge/cleanup branch `pteca-live-cache` (kept untouched per user instruction; work lands
+      directly on `main`), install binaries.
 
 ## dti-v (other session, Stage P)
 
@@ -93,20 +83,16 @@ stays at request boundaries unless a provider exposes decode-time control.
 Per-token heuristics only: the same `[a-z0-9_]` word tokens and 2/3/4/dynamic-k n-grams for every
 harness and provider; no provider- or model-specific tokenizers.
 
-- [ ] T.1 `ptok_block` in `cli/harness.c`: run the stream (`xksm_stream_*`) over the turn's own
-      text; for every token whose n-gram (k >= 2) matches stored memories, inject the COMPLETE
-      memory, labelled with the matching n-gram, k, occurrences, token position, memory id,
-      time and namespace. A memory that does not fit the remaining hook budget is skipped,
-      never cut. Current session excluded; each memory once per block.
-- [ ] T.2 Generation side: `Stop` (Claude Code `last_assistant_message`), `PostGen` (omp),
-      Codex/agy turn ends run the stream over generated text and store the matched memory ids as
-      pending evidence (`<harness>:ptok_pending:<session>`).
-- [ ] T.3 Pre-hooks (prompt, pre-tool, post-tool, PreTurn) emit the pending evidence plus the
-      turn's own matches as one appended block after the regular recall block; pending cleared
-      once injected. Append-only: earlier blocks never change.
-- [ ] T.4 `xksm stream [--harness H] [--session S]`: stdin -> one JSON line per token (monitoring,
-      dti-v).
-- [ ] T.5 Tests (cli_harness.sh): complete-memory injection, n-gram labels, budget skip without
-      truncation, pending carry-over from Stop to the next prompt; full ctest, ASan, TSan.
-- [ ] T.6 Install, measure hook latency, tell the dti-v session the install time (cachewatch on
-      Claude Code transcripts from then on).
+- [x] T.1 `ptok_block` in `cli/harness.c`: complete-memory injection with n-gram labels, budget
+      skip without truncation, current session exclusion, heap-grown unbounded token ring,
+      `XKSM_PTOK_MIN_K=3`, `XKSM_PTOK_MAX_OCC=8`, FNV-1a 64 body dedup, and calibrated `d1` gate.
+- [x] T.2 Generation side: `Stop`, `PostGen` (omp, AGY, Claude Code), and `TurnEnd` collect
+      matches into `<harness>:ptok_pending:<session>`.
+- [x] T.3 Pre-hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreTurn`, AGY `PreInvocation`)
+      emit pending + turn matches as one appended block and clear pending once injected.
+- [x] T.4 `xksm stream [--harness H] [--session S]`: stdin -> one JSON line per committed token
+      (`cli/harness.c` `xksm_cli_stream`, verified in `tests/cli_harness.sh`).
+- [x] T.5 Tests (`tests/cli_harness.sh` 158/158): complete-memory injection, n-gram labels, budget
+      skip without truncation, Stop->prompt pending carry-over, `XKSM_PTOK_MIN_K`, `XKSM_PTOK_MAX_OCC`,
+      body dedup, `xksm stream`, `.ledger` hash log; Release `32/32`, ASan `7/7`, TSan `8/8`.
+- [ ] T.6 Install, measure live hook latency, notify `dti-v` session of install time.

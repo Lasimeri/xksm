@@ -14,6 +14,7 @@ int xksm_cli_default_store(char *out, size_t cap, int create_dirs);
 int xksm_cli_parse_time_spec(const char *spec, int64_t *out_us);
 
 int xksm_cli_hook(const char *harness);
+int xksm_cli_stream(int argc, char **argv);
 int xksm_cli_turn(int argc, char **argv);
 int xksm_cli_context(int argc, char **argv);
 int xksm_cli_ngram_recall(int argc, char **argv);

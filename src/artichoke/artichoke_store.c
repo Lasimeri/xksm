@@ -1119,23 +1119,24 @@ static void open_telemetry_shm(art_db *db)
         art_telem_shm *shm = (art_telem_shm *)m;
         if (memcmp(shm->hdr.magic, ART_TELEM_MAGIC, 8) != 0 ||
             shm->hdr.ring_cap != XKSM_HOOK_RING_CAP ||
-            (shm->hdr.version != 1u && shm->hdr.version != 2u && shm->hdr.version != 3u)) {
+            (shm->hdr.version != 1u && shm->hdr.version != 2u && shm->hdr.version != 3u &&
+             shm->hdr.version != 4u)) {
             memset(shm, 0, sizeof *shm);
             memcpy(shm->hdr.magic, ART_TELEM_MAGIC, 8);
-            shm->hdr.version = 3u;
+            shm->hdr.version = 4u;
             shm->hdr.ring_cap = XKSM_HOOK_RING_CAP;
-        } else if (shm->hdr.version < 3u) {
+        } else if (shm->hdr.version < 4u) {
             if (shm->hdr.version == 1u) {
                 size_t off = offsetof(art_telem_hdr, bytes_read_total);
                 memset((uint8_t *)&shm->hdr + off, 0, sizeof(art_telem_hdr) - off);
                 atomic_store_explicit(&shm->hdr.recall_hist_pos, 0u, memory_order_relaxed);
-            } else {
+            } else if (shm->hdr.version == 2u) {
                 size_t off = offsetof(art_telem_hdr, pteca_tokens_ingested);
                 memset((uint8_t *)&shm->hdr + off, 0, sizeof(art_telem_hdr) - off);
             }
-            /* Clear hook ring on v1/v2 -> v3 upgrade so shifted v3 hook_event layout is clean */
+            /* Clear hook ring on <v4 -> v4 upgrade so shifted v4 hook_event layout is clean */
             memset(shm->ring, 0, sizeof shm->ring);
-            shm->hdr.version = 3u;
+            shm->hdr.version = 4u;
         }
     }
 }
@@ -1177,6 +1178,12 @@ static xksm_status reload_all_locked(art_db *db)
     reload_optional_mmap(db, &db->ngrams, "ngrams.f16");
     reload_optional_mmap(db, &db->mgrams, "mgrams.f16");
     reload_optional_mmap(db, &db->infini, "infini.idx");
+    if (db->ngrams.ptr && db->ngrams.map_len > 0)
+        (void)posix_madvise(db->ngrams.ptr, db->ngrams.map_len, POSIX_MADV_RANDOM);
+    if (db->mgrams.ptr && db->mgrams.map_len > 0)
+        (void)posix_madvise(db->mgrams.ptr, db->mgrams.map_len, POSIX_MADV_RANDOM);
+    if (db->infini.ptr && db->infini.map_len > 0)
+        (void)posix_madvise(db->infini.ptr, db->infini.map_len, POSIX_MADV_RANDOM);
     sync_ngram_ram_locked(db);
     reload_optional_mmap(db, &db->lex, "lex.inv");
     /* Optional Phase 7 lineage.idx slab (writable on rw handles when present) */
@@ -4374,7 +4381,8 @@ static art_telem_shm *telem_shm(art_db *db)
         return NULL;
     art_telem_shm *shm = (art_telem_shm *)db->telem.ptr;
     if (memcmp(shm->hdr.magic, ART_TELEM_MAGIC, 8) != 0 ||
-        (shm->hdr.version != 1u && shm->hdr.version != 2u && shm->hdr.version != 3u) ||
+        (shm->hdr.version != 1u && shm->hdr.version != 2u && shm->hdr.version != 3u &&
+         shm->hdr.version != 4u) ||
         shm->hdr.ring_cap != XKSM_HOOK_RING_CAP)
         return NULL;
     return shm;
@@ -4633,7 +4641,7 @@ xksm_status art_telem_record_hook(art_db *db, const xksm_hook_event *ev)
     if (db->read_only)
         return XKSM_OK;
     art_telem_shm *shm = telem_shm(db);
-    if (!shm)
+    if (!shm || shm->hdr.version < 4u)
         return XKSM_OK;
     uint64_t seq = atomic_fetch_add_explicit(&shm->hdr.hook_seq, 1ull, memory_order_acq_rel) + 1ull;
     uint32_t idx = (uint32_t)((seq - 1ull) % XKSM_HOOK_RING_CAP);
@@ -4668,7 +4676,7 @@ xksm_status art_telem_read_hooks(art_db *db, xksm_hook_event *out, size_t cap, s
         return XKSM_EINVAL;
     *count_out = 0;
     art_telem_shm *shm = telem_shm(db);
-    if (!shm)
+    if (!shm || shm->hdr.version < 4u)
         return XKSM_OK;
     xksm_hook_event tmp[XKSM_HOOK_RING_CAP];
     size_t n = 0;
@@ -4785,7 +4793,7 @@ void art_telem_snapshot(art_db *db, uint64_t ram_limit_bytes, uint64_t ram_cache
     }
     if (db->infini.ptr && db->infini.map_len >= sizeof(art_infini_hdr)) {
         const art_infini_hdr *ih = (const art_infini_hdr *)db->infini.ptr;
-        if (memcmp(ih->magic, ART_INFINI_MAGIC, 8) == 0 && ih->version == 1u) {
+        if (memcmp(ih->magic, ART_INFINI_MAGIC, 8) == 0 && ih->version == 2u) {
             out->infini_tokens_indexed = ih->n_tokens;
             out->infini_docs_indexed = ih->n_docs;
             out->infini_bytes = db->infini.file_len;
