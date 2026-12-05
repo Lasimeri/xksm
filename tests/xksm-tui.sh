@@ -298,6 +298,34 @@ EOF
     grep -q 'Live Hook Monitor' "$w/dump-hooks-alias.txt" || return 1
 }
 
+# 9b. Tab 4 hook monitor follows the newest hook on row 0; a hook selected below row 0 stays put
+reg_hooks_follow_newest() {
+    w=$D/reg_hf
+    [ -d "$w" ] && find "$w" -depth -delete
+    mkdir -p "$w/snap" "$w/xdg"
+    cat > "$w/hf.script" <<'EOF'
+4
+Snap:one
+Exec:printf 'two quartz hook\n' | "$XKSM_CLI" context --harness agy --session sess-follow-2 > /dev/null
+Sync
+Snap:followed
+Down
+Exec:printf 'three quartz hook\n' | "$XKSM_CLI" context --harness agy --session sess-follow-3 > /dev/null
+Sync
+Snap:pinned
+EOF
+    env_run() { XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" XKSM_STORE=fixture.art "$@"; }
+    (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art &&
+        printf 'one quartz hook\n' | env_run "$XKSM_CLI" context --harness agy --session sess-follow-1 > /dev/null &&
+        XKSM_CLI="$XKSM_CLI" LC_ALL=C.UTF-8 env_run "$T" --script hf.script --snapshot snap --size 160x36 fixture.art > /dev/null) || return 1
+    sel() { grep -E '> #[0-9]+ ' "$w/snap/$1.txt"; }
+    [ "$(sel one | wc -l)" = 1 ] || return 1
+    sel one | grep -q 'one quartz' || return 1
+    sel followed | grep -q 'two quartz' || return 1
+    sel pinned | grep -q 'one quartz' || return 1
+    grep -q 'three quartz' "$w/snap/pinned.txt" || return 1
+}
+
 # 10. Tab 6 paired [1] Backup & Encrypt <-> [2] Decrypt & Import sub-pages
 reg_backup_paired_pages() {
     w=$D/reg_bp
@@ -329,6 +357,7 @@ check_reg reg_dump_tab
 check_reg reg_explain_engine_store
 check_reg reg_harnesses_and_config
 check_reg reg_engine_and_hooks_tab
+check_reg reg_hooks_follow_newest
 check_reg reg_backup_paired_pages
 
 echo "xksm-tui: $((n - fails + reg_total - reg_ok))/$n golden screens + $reg_ok/$reg_total regressions passed"

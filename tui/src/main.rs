@@ -1035,16 +1035,23 @@ impl App {
         }
     }
 
+    /// Reload the hook ring (newest first). The selection follows the newest hook while it sits
+    /// on row 0 (or nothing is selected) and the payload inspector is closed; once the user moves
+    /// down to an older hook, that hook stays selected by `seq` until they return to row 0.
     fn reload_hooks(&mut self) {
-        let keep_seq = self
-            .hook_state
-            .selected()
-            .and_then(|i| self.filtered_hooks().get(i).map(|e| e.seq));
+        let sel = self.hook_state.selected();
+        let follow = !self.hook_payload_focus && sel.map_or(true, |i| i == 0);
+        let keep_seq = sel.and_then(|i| self.filtered_hooks().get(i).map(|e| e.seq));
         self.hook_events = self.st.hook_events();
         let filt = self.filtered_hooks();
         if filt.is_empty() {
             self.hook_state.select(None);
             self.hook_payload_scroll = 0;
+        } else if follow {
+            if keep_seq != Some(filt[0].seq) {
+                self.hook_payload_scroll = 0;
+            }
+            self.hook_state.select(Some(0));
         } else if let Some(seq) = keep_seq {
             let pos = filt.iter().position(|e| e.seq == seq).unwrap_or(0);
             self.hook_state.select(Some(pos));
