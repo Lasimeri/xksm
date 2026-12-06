@@ -780,7 +780,7 @@ uint64_t art_infini_indexed_slots(art_db *db)
 /* ---- live tail tier: memories newer than infini.idx, indexed in RAM ------------------- */
 
 /* Newest slots indexed by the tail tier when infini.idx is missing or far behind; the
- * harness rebuilds infini.idx every auto_rebuild_threshold (default 500) new memories. */
+ * harness rebuilds infini.idx every auto_rebuild_threshold (default 250) new memories. */
 #define ART_INFINI_TAIL_MAX_SLOTS 65536u
 
 struct art_infini_tail {

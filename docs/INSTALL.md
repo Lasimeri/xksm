@@ -171,9 +171,9 @@ Tune recall, diversity, thread pools, cache sizing, GitHub repo, and backup sche
 commands, hooks, MCP servers, and the TUI share this file; environment variables always take
 precedence over `config.ini`.
 
-Supported keys (20 parameters):
+Supported keys (19 parameters):
 `turn_recall_min`, `turn_recall_max`, `turn_recall_k`, `turn_recall_budget`,
-`turn_recall_floor`, `turn_recall_cooldown`, `max_per_session`, `mmr_max_cos`, `recency_days`,
+`turn_recall_floor`, `turn_recall_cooldown`, `mmr_max_cos`, `recency_days`,
 `cross_harness` (`off|project|all`), `recall_code` (`0|1`), `threads`, `embed_threads`,
 `cache_percent`, `cache_mb` (`256` MiB host RAM buffer), `l3_buffer_mb` (`8` MiB strict L3 hot
 vector buffer), `ngram_residency` (`ram|disk`, always IEEE-754 F16), `auto_rebuild_threshold`,

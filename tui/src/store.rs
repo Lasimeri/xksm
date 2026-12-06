@@ -107,7 +107,6 @@ pub struct Config {
     pub turn_recall_budget: i32,
     pub turn_recall_floor: f64,
     pub turn_recall_cooldown: i32,
-    pub max_per_session: i32,
     pub mmr_max_cos: f64,
     pub recency_days: f64,
     pub cross_harness: String,
@@ -331,7 +330,6 @@ impl Config {
             turn_recall_budget: raw.turn_recall_budget,
             turn_recall_floor: raw.turn_recall_floor,
             turn_recall_cooldown: raw.turn_recall_cooldown,
-            max_per_session: raw.max_per_session,
             mmr_max_cos: raw.mmr_max_cos,
             recency_days: raw.recency_days,
             cross_harness: cbuf_to_string(&raw.cross_harness),
@@ -356,7 +354,6 @@ impl Config {
         raw.turn_recall_budget = self.turn_recall_budget;
         raw.turn_recall_floor = self.turn_recall_floor;
         raw.turn_recall_cooldown = self.turn_recall_cooldown;
-        raw.max_per_session = self.max_per_session;
         raw.mmr_max_cos = self.mmr_max_cos;
         raw.recency_days = self.recency_days;
         write_cbuf(&mut raw.cross_harness, &self.cross_harness);
@@ -1640,7 +1637,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_c_roundtrip_preserves_all_17_fields() {
+    fn config_c_roundtrip_preserves_all_19_fields() {
         let mut cfg = Store::default_config();
         cfg.turn_recall_min = 3;
         cfg.turn_recall_max = 12;
@@ -1648,7 +1645,6 @@ mod tests {
         cfg.turn_recall_budget = 6400;
         cfg.turn_recall_floor = 0.0125;
         cfg.turn_recall_cooldown = 7;
-        cfg.max_per_session = 4;
         cfg.mmr_max_cos = 0.85;
         cfg.recency_days = 45.0;
         cfg.cross_harness = "project".into();

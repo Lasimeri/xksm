@@ -517,9 +517,9 @@ choice.
 ## D36. Persistent `config.ini` and complete 9-tab real-time Rust TUI (`v0.6.0`-`v0.7.0`)
 
 - **Shared configuration (`src/core/config.c`):** `~/.config/xks-memory/config.ini` persists
-  all 20 tuning parameters (including `cache_mb = 256`, `l3_buffer_mb = 8`, `ngram_residency = ram`,
-  `turn_recall_*`, `max_per_session`, `mmr_max_cos`, `recency_days`, `cross_harness`, `threads`,
-  `embed_threads`, `cache_percent`, `auto_rebuild_threshold`, `github_repo`, `backup_schedule`)
+  all 19 tuning parameters (including `cache_mb = 256`, `l3_buffer_mb = 8`, `ngram_residency = disk`,
+  `turn_recall_*`, `mmr_max_cos = 0.95`, `recency_days`, `cross_harness`, `threads`,
+  `embed_threads`, `cache_percent`, `auto_rebuild_threshold = 250`, `github_repo`, `backup_schedule`)
   across CLI, hooks, MCP, and TUI, with environment variables overriding `config.ini`.
 - **9-tab Rust TUI (`tui/`, zero external crates, MSRV 1.75, zero SQLite linkage):**
   `1 Sess`, `2 Recall`, `3 Mems`, `4 Engine`, `5 Store`, `6 Backup`, `7 Agents`, `8 Config`,

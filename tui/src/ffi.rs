@@ -214,7 +214,6 @@ pub struct xksm_config {
     pub turn_recall_budget: c_int,
     pub turn_recall_floor: f64,
     pub turn_recall_cooldown: c_int,
-    pub max_per_session: c_int,
     pub mmr_max_cos: f64,
     pub recency_days: f64,
     pub cross_harness: [c_char; 16],
@@ -613,11 +612,15 @@ mod tests {
 
         let mut cfg: xksm_config = unsafe { std::mem::zeroed() };
         unsafe { xksm_config_defaults(&mut cfg) };
-        assert!((1..=20).contains(&cfg.turn_recall_min));
-        assert!((1..=32).contains(&cfg.turn_recall_max));
-        assert!(cfg.turn_recall_budget >= 400);
+        assert_eq!(cfg.turn_recall_min, 1);
+        assert_eq!(cfg.turn_recall_max, 8);
+        assert_eq!(cfg.turn_recall_k, 0);
+        assert_eq!(cfg.turn_recall_budget, 4096);
+        assert!((cfg.turn_recall_floor - 0.05).abs() < 1e-9);
+        assert_eq!(cfg.turn_recall_cooldown, 0);
+        assert!((cfg.mmr_max_cos - 0.95).abs() < 1e-9);
         assert!(cfg.cache_percent >= 5 && cfg.cache_percent <= 50);
-        assert!(cfg.auto_rebuild_threshold >= 50);
+        assert_eq!(cfg.auto_rebuild_threshold, 250);
         assert_eq!(cfg.recall_code, 1);
         assert_eq!(cfg.threads, r);
         assert_eq!(cfg.embed_threads, e);

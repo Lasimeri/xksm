@@ -140,8 +140,8 @@ post_out2_def=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":
 check "a second PostToolUse stores nothing twice" 2 "$(dump_store | grep 'session sess-thr' | grep -c -E 'kappa|lambda')"
 check "default disabled cooldown allows repeat matching injection" 1 "$(printf '%s' "$post_out2_def" | grep -c 'session sess-one')"
 # Opt-in cooldown (XKSM_INJECT_COOLDOWN=8) suppresses repeat and PreCompact resets it
-post_out_cd1=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_MAX_PER_SESSION=0 XKSM_INJECT_COOLDOWN=8 "$X" hook)
-post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_MAX_PER_SESSION=0 XKSM_INJECT_COOLDOWN=8 "$X" hook)
+post_out_cd1=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_INJECT_COOLDOWN=8 "$X" hook)
+post_out2=$(printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"lattice cache eviction"}}' "$T3" | XKSM_TURN_RECALL_K=4 XKSM_INJECT_COOLDOWN=8 "$X" hook)
 check "opt-in cooldown suppresses duplicate mid-turn injection" 0 "$(printf '%s' "$post_out2" | grep -c 'session sess-one')"
 # PreCompact resets cooldown so the next turn restores prior-session context
 printf '{"session_id":"sess-three","transcript_path":"%s","cwd":"/tmp/p3","hook_event_name":"PreCompact"}' "$T3" | XKSM_INJECT_COOLDOWN=8 "$X" hook > /dev/null
@@ -408,7 +408,7 @@ check "recovered store passes full SHA-256 + SHA3-512 verify" 0 $?
 PATH="$MOCKBIN:$PATH" "$X" sync --github owner/private-repo > /dev/null
 check "seamless zero-password bi-directional xksm sync exit 0" 0 $?
 
-# Per-session cap (1.1), cross-harness (1.4), explain (1.5)
+# Unlimited per-session recall (no max_per_session cap), cross-harness (1.4), explain (1.5)
 for si in 1 2 3 4 5; do
     printf 'vortexbeam881 repeated chunk number %d in one session' "$si" | "$X" turn --harness captest --session single-s --role assistant --cwd /tmp/proj-alpha > /dev/null
 done
@@ -416,14 +416,17 @@ printf 'vortexbeam881 distinct session chunk alpha' | "$X" turn --harness captes
 printf 'crossbeam552 shared project note from omp' | "$X" turn --harness omp --session omp-proj-1 --role assistant --cwd /tmp/proj-alpha > /dev/null
 printf 'crossbeam552 trace tool output should stay hidden' | "$X" turn --harness omp --session omp-proj-1 --role tool_result --cwd /tmp/proj-alpha > /dev/null
 
-cap_out=$(printf 'vortexbeam881' | XKSM_MAX_PER_SESSION=2 XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness captest --session cur-s --turn)
+# Verify legacy max_per_session=2 in config.ini is ignored and >2 hits from single-s are admitted
+printf 'max_per_session = 2\n' > "$D/legacy_cap.ini"
+cap_out=$(printf 'vortexbeam881' | XKSM_CONFIG="$D/legacy_cap.ini" XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" context --harness captest --session cur-s --turn)
 cap_single=$(printf '%s\n' "$cap_out" | grep -c 'session single-s' || true)
 cap_other=$(printf '%s\n' "$cap_out" | grep -c 'session other-s' || true)
-check "per-session cap limits single-s to <=2" 1 "$([ "$cap_single" -le 2 ] && [ "$cap_single" -ge 1 ] && echo 1 || echo 0)"
-check "per-session cap admits other-s" 1 "$cap_other"
+check "no per-session cap admits >2 hits from single-s even with legacy ini" 1 "$([ "$cap_single" -ge 3 ] && echo 1 || echo 0)"
+check "multi-session recall still admits other-s" 1 "$cap_other"
 
-exp_out=$(XKSM_MAX_PER_SESSION=2 XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" explain --harness captest --session cur-s --turn vortexbeam881)
-check "explain reports DROP:session_cap" 1 "$(printf '%s\n' "$exp_out" | grep -c 'DROP:session_cap' | awk '{print ($1>=1)?1:0}')"
+exp_out=$(XKSM_CONFIG="$D/legacy_cap.ini" XKSM_TURN_K_MIN=1 XKSM_TURN_K_MAX=6 "$X" explain --harness captest --session cur-s --turn vortexbeam881)
+check "explain reports zero DROP:session_cap" 0 "$(printf '%s\n' "$exp_out" | grep -c 'DROP:session_cap' || true)"
+check "explain omits max_per_session header key" 0 "$(printf '%s\n' "$exp_out" | grep -c 'max_per_session=' || true)"
 check "explain reports summary line" 1 "$(printf '%s\n' "$exp_out" | grep -c '^summary: ncand=')"
 
 xh_off=$(printf 'crossbeam552' | "$X" context --harness captest --session cur-s --cwd /tmp/proj-alpha --cross-harness off)

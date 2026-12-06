@@ -296,10 +296,8 @@ Defaults: `k = 5`, `min_cos = 0.6`, `alpha = 0.5`, `unknown_only = 0`.
    `score(memory) = w_lexical / (k + lexical_rank) + w_vector / (k + vector_rank)` (`k = 60`).
 3. **Post-fusion diversity & temporal controls** (configured in `~/.config/xks-memory/config.ini`
    or overridden by env vars / CLI flags):
-   - **Per-session cap (`max_per_session`, default `2`):** prevents a single long session from
-     monopolizing recall slots.
-   - **MMR cosine dedup (`mmr_max_cos`, default `0.90`):** drops near-duplicate chunks based on
-     pairwise vector cosine similarity.
+   - **MMR cosine dedup (`mmr_max_cos`, default `0.95`):** drops near-duplicate chunks based on
+     pairwise vector cosine similarity (no artificial per-session memory cap).
    - **Recency weighting (`recency_days`, default `30`) & time bounds (`--since` / `--before`):**
      biases toward recent context or restricts results to an exact time window.
    - **Cross-harness scope (`cross_harness = off|project|all`):** opt-in recall across harnesses
@@ -426,8 +424,7 @@ artichoke bench notes.art --queries 100 --threads 4               # benchmark F1
 | `unknown_only` | 0 | same | 1 = expand only words the store lacks |
 | `limit` / `depth` | 10 / 50 | `xksm_hybrid_opts` | fused hits returned / per-list candidate depth |
 | `k` (RRF) / weights | 60 / `1, 1` | same | RRF constant and lexical/vector weights |
-| `max_per_session` | 2 | `config.ini` / `XKSM_MAX_PER_SESSION` | max hits from any single session |
-| `mmr_max_cos` | 0.90 | `config.ini` / `XKSM_MMR_MAX_COS` | MMR cosine dedup threshold |
+| `mmr_max_cos` | 0.95 | `config.ini` / `XKSM_MMR_MAX_COS` | MMR cosine dedup threshold |
 | `recency_days` | 30 | `config.ini` / `XKSM_RECENCY_DAYS` | temporal recency decay horizon |
 | `threads` / `embed_threads` | 4 / 4 (1..128) | `config.ini` / `XKSM_THREADS` / `XKSM_EMBED_THREADS` | separate recall and embedding worker pools |
 

@@ -51,11 +51,10 @@ interactively inside `xksm-tui` Tab `8 Config & Tuning`:
 | `turn_recall_min` | `XKSM_TURN_K_MIN` | Minimum dynamic per-turn recall hits |
 | `turn_recall_max` | `XKSM_TURN_K_MAX` | Maximum dynamic per-turn recall hits |
 | `turn_recall_k` | `XKSM_TURN_RECALL_K` | Pin fixed per-turn recall hit count (`min = max`) |
-| `turn_recall_budget` | `XKSM_TURN_CHARS` | Character budget ceiling for injected turn context |
-| `turn_recall_floor` | `XKSM_TURN_MIN_COS` | Cosine relevance gate floor for mid-turn recall |
-| `turn_recall_cooldown` | `XKSM_INJECT_COOLDOWN` | Per-session repeat-injection cooldown in turns (`0` = off) |
-| `max_per_session` | `XKSM_MAX_PER_SESSION` | Cap hits contributed by any single earlier session (default `2`) |
-| `mmr_max_cos` | `XKSM_MMR_MAX_COS` | MMR cosine near-duplicate suppression threshold (default `0.90`) |
+| `turn_recall_budget` | `XKSM_TURN_CHARS` | Character budget ceiling for injected turn context (default `4096`) |
+| `turn_recall_floor` | `XKSM_TURN_RECALL_FLOOR` | Minimum fused RRF score floor for mid-turn recall (default `0.0500`) |
+| `turn_recall_cooldown` | `XKSM_INJECT_COOLDOWN` | Per-session repeat-injection cooldown in turns (`0` = off, default `0`) |
+| `mmr_max_cos` | `XKSM_MMR_MAX_COS` | MMR cosine near-duplicate suppression threshold (default `0.95`) |
 | `recency_days` | `XKSM_RECENCY_DAYS` | Temporal recency weighting horizon in days (default `30`) |
 | `cross_harness` | `XKSM_CROSS_HARNESS` | `off` (strict isolation), `project` (same `cwd`), or `all` (dialogue across harnesses) |
 | `recall_code` | `XKSM_RECALL_CODE` | `1` (default) recalls verbal + own-harness code-bearing `-trace` memories with preserved indentation; `0` verbal only |

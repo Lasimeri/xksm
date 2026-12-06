@@ -903,7 +903,7 @@ static void maintain(xksm *x, int allow_build)
 
     xksm_config bcfg;
     xksm_config_load(&bcfg);
-    size_t thresh = (size_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 200);
+    size_t thresh = (size_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 250);
     int64_t live = xksm_memory_count(x, NULL);
     size_t total = live > 0 ? (size_t)live : 0;
     if (total == 0)
@@ -2265,14 +2265,12 @@ static size_t filter_rrf_pool(const pool_filter_ctx *f, const xksm_hybrid_result
 
 typedef struct sel_state {
     xksm *x;
-    size_t max_per_sess;
     int use_mmr;
     double mmr_max_cos;
     size_t dim;
     float *sel_vecs;
     uint8_t *sel_has_vec;
     float *cur_vec;
-    char (*sel_sids)[128];
     size_t total_sel;
     uint64_t mmr_drops;
 } sel_state;
@@ -2284,16 +2282,8 @@ static void select_from_pool(sel_state *st, ranked_cand *rc, size_t ncand, size_
         if (rc[i].used || rc[i].drop_reason)
             continue;
         const char *reason = NULL;
-        if (st->max_per_sess > 0 && rc[i].sid[0] && st->sel_sids) {
-            size_t scnt = 0;
-            for (size_t j = 0; j < st->total_sel; ++j)
-                if (!strcmp(st->sel_sids[j], rc[i].sid))
-                    ++scnt;
-            if (scnt >= st->max_per_sess)
-                reason = "DROP:session_cap";
-        }
         int got_v = 0;
-        if (!reason && st->use_mmr && st->sel_vecs && st->sel_has_vec && st->cur_vec) {
+        if (st->use_mmr && st->sel_vecs && st->sel_has_vec && st->cur_vec) {
             if (fetch_mem_vec(st->x, rc[i].id, st->cur_vec, st->dim)) {
                 got_v = 1;
                 for (size_t j = 0; j < st->total_sel; ++j) {
@@ -2308,15 +2298,11 @@ static void select_from_pool(sel_state *st, ranked_cand *rc, size_t ncand, size_
         }
         if (reason) {
             rc[i].drop_reason = reason;
-            if (!strcmp(reason, "DROP:mmr_dup"))
-                st->mmr_drops++;
+            st->mmr_drops++;
             continue;
         }
         rc[i].used = 1;
         pool_out[(*pool_sel)++] = rc[i].id;
-        if (st->sel_sids)
-            snprintf(st->sel_sids[st->total_sel], sizeof st->sel_sids[st->total_sel], "%s",
-                     rc[i].sid);
         if (got_v && st->sel_vecs && st->sel_has_vec) {
             memcpy(st->sel_vecs + st->total_sel * st->dim, st->cur_vec, st->dim * sizeof(float));
             st->sel_has_vec[st->total_sel] = 1;
@@ -2412,7 +2398,6 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
     int cross_mode = cross_override ? parse_cross_mode(cross_override)
                                     : parse_cross_mode(cfg.cross_harness);
     int recall_code = cfg.recall_code != 0;
-    size_t max_per_sess = (size_t)(cfg.max_per_session >= 0 ? cfg.max_per_session : 2);
     double mmr_max_cos = cfg.mmr_max_cos;
 
     /* Model-free Adaptive Retrieval Controller (Phase 0.8 A1): inspect query length, code/symbol
@@ -2646,9 +2631,9 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
         fprintf(explain_out,
                 "xksm explain: harness=%s mode=%s cross=%s recall_code=%d built=%zu dim=%zu "
                 "min_cos=%.2f hi_cos=%.2f min_bm25=%.1f recency_days=%.1f "
-                "max_per_session=%zu mmr_max_cos=%.2f pool_verbal=%zu pool_code=%zu\n",
+                "mmr_max_cos=%.2f pool_verbal=%zu pool_code=%zu\n",
                 h->harness, is_mid_turn ? "turn" : "prompt", cross_mode_name(cross_mode),
-                recall_code, built, dim, min_cos, hi_cos, min_bm25, recency_days, max_per_sess,
+                recall_code, built, dim, min_cos, hi_cos, min_bm25, recency_days,
                 mmr_max_cos, r_v.count, r_c.count);
         fprintf(explain_out, "%-6s %-4s %-8s %-12s %-14s %7s %7s %7s %7s %-4s %s\n", "POOL", "RAW",
                 "MEM_ID", "NS", "SESSION", "VCOS", "EFFCOS", "BM25", "RRF", "PROJ", "DECISION");
@@ -2744,14 +2729,12 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
 
             sel_state ss = {0};
             ss.x = h->x;
-            ss.max_per_sess = max_per_sess;
             ss.use_mmr = have_vec && mmr_max_cos > 0.0 && mmr_max_cos < 1.0 && dim > 0;
             ss.mmr_max_cos = mmr_max_cos;
             ss.dim = dim;
             ss.sel_vecs = ss.use_mmr ? calloc(k_dyn * dim, sizeof(float)) : NULL;
             ss.sel_has_vec = ss.use_mmr ? calloc(k_dyn, 1) : NULL;
             ss.cur_vec = ss.use_mmr ? malloc(dim * sizeof(float)) : NULL;
-            ss.sel_sids = calloc(k_dyn, sizeof *ss.sel_sids);
 
             /* Pass 1: guaranteed delineated quotas */
             if (is_mid_turn) {
@@ -2818,7 +2801,6 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
             free(ss.sel_vecs);
             free(ss.sel_has_vec);
             free(ss.cur_vec);
-            free(ss.sel_sids);
 
             size_t nsel = nsel_v + nsel_c;
             if (out && nsel) {
@@ -4758,7 +4740,7 @@ int xksm_cli_login_build(int argc, char **argv)
     /* Phase 3: Dynamic semantic + F16 n-gram + unbounded v2 SA-IS infini.idx expansion */
     xksm_config bcfg;
     xksm_config_load(&bcfg);
-    uint64_t thresh = (uint64_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 500);
+    uint64_t thresh = (uint64_t)(bcfg.auto_rebuild_threshold >= 50 ? bcfg.auto_rebuild_threshold : 250);
     int64_t active = xksm_memory_count(x, NULL);
     size_t built = xksm_semantic_built_memories(x);
     xksm_telemetry_update_build(x, 1u, 3u, trigger, (uint64_t)built,

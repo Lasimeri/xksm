@@ -1,8 +1,8 @@
-//! Declarative metadata and editing logic for all 20 persistent fields in
+//! Declarative metadata and editing logic for all 19 persistent fields in
 //! ~/.config/xks-memory/config.ini (exact match with include/xksm.h and src/core/config.c).
 use crate::store::Config;
 
-pub const CONFIG_FIELD_COUNT: usize = 20;
+pub const CONFIG_FIELD_COUNT: usize = 19;
 
 pub struct ConfigFieldMeta {
     pub key: &'static str,
@@ -40,11 +40,6 @@ pub const CONFIG_FIELDS: [ConfigFieldMeta; CONFIG_FIELD_COUNT] = [
         key: "turn_recall_cooldown",
         range: "0..50",
         desc: "Turns before the same memory may re-inject",
-    },
-    ConfigFieldMeta {
-        key: "max_per_session",
-        range: "0..16",
-        desc: "Maximum recalled memories from a single session",
     },
     ConfigFieldMeta {
         key: "mmr_max_cos",
@@ -137,56 +132,55 @@ pub fn format_field(cfg: &Config, idx: usize) -> String {
         3 => format!("{} chars", cfg.turn_recall_budget),
         4 => format!("{:.4}", cfg.turn_recall_floor),
         5 => cfg.turn_recall_cooldown.to_string(),
-        6 => cfg.max_per_session.to_string(),
-        7 => format!("{:.2}", cfg.mmr_max_cos),
-        8 => {
+        6 => format!("{:.2}", cfg.mmr_max_cos),
+        7 => {
             if cfg.recency_days <= 0.0 {
                 "0.0 (off)".into()
             } else {
                 format!("{:.1} d", cfg.recency_days)
             }
         }
-        9 => {
+        8 => {
             if cfg.cross_harness.is_empty() {
                 "off".into()
             } else {
                 cfg.cross_harness.clone()
             }
         }
-        10 => {
+        9 => {
             if cfg.recall_code != 0 {
                 "1 (on)".into()
             } else {
                 "0 (verbal only)".into()
             }
         }
-        11 => cfg.threads.to_string(),
-        12 => cfg.embed_threads.to_string(),
-        13 => format!("{} %", cfg.cache_percent),
-        14 => cfg.auto_rebuild_threshold.to_string(),
-        15 => {
+        10 => cfg.threads.to_string(),
+        11 => cfg.embed_threads.to_string(),
+        12 => format!("{} %", cfg.cache_percent),
+        13 => cfg.auto_rebuild_threshold.to_string(),
+        14 => {
             if cfg.github_repo.is_empty() {
                 "(not set)".into()
             } else {
                 cfg.github_repo.clone()
             }
         }
-        16 => {
+        15 => {
             if cfg.backup_schedule.is_empty() {
                 "off".into()
             } else {
                 cfg.backup_schedule.clone()
             }
         }
-        17 => {
+        16 => {
             if cfg.cache_mb == 0 {
                 "0 (unlimited)".into()
             } else {
                 format!("{} MiB", cfg.cache_mb)
             }
         }
-        18 => format!("{} MiB (strict L3)", cfg.l3_buffer_mb),
-        19 => format!(
+        17 => format!("{} MiB (strict L3)", cfg.l3_buffer_mb),
+        18 => format!(
             "{} (F16)",
             if cfg.ngram_residency == "disk" { "disk" } else { "ram" }
         ),
@@ -202,30 +196,29 @@ pub fn raw_value_for_edit(cfg: &Config, idx: usize) -> String {
         3 => cfg.turn_recall_budget.to_string(),
         4 => format!("{:.4}", cfg.turn_recall_floor),
         5 => cfg.turn_recall_cooldown.to_string(),
-        6 => cfg.max_per_session.to_string(),
-        7 => format!("{:.2}", cfg.mmr_max_cos),
-        8 => format!("{:.1}", cfg.recency_days),
-        9 => cfg.cross_harness.clone(),
-        10 => cfg.recall_code.to_string(),
-        11 => cfg.threads.to_string(),
-        12 => cfg.embed_threads.to_string(),
-        13 => cfg.cache_percent.to_string(),
-        14 => cfg.auto_rebuild_threshold.to_string(),
-        15 => cfg.github_repo.clone(),
-        16 => cfg.backup_schedule.clone(),
-        17 => cfg.cache_mb.to_string(),
-        18 => cfg.l3_buffer_mb.to_string(),
-        19 => cfg.ngram_residency.clone(),
+        6 => format!("{:.2}", cfg.mmr_max_cos),
+        7 => format!("{:.1}", cfg.recency_days),
+        8 => cfg.cross_harness.clone(),
+        9 => cfg.recall_code.to_string(),
+        10 => cfg.threads.to_string(),
+        11 => cfg.embed_threads.to_string(),
+        12 => cfg.cache_percent.to_string(),
+        13 => cfg.auto_rebuild_threshold.to_string(),
+        14 => cfg.github_repo.clone(),
+        15 => cfg.backup_schedule.clone(),
+        16 => cfg.cache_mb.to_string(),
+        17 => cfg.l3_buffer_mb.to_string(),
+        18 => cfg.ngram_residency.clone(),
         _ => String::new(),
     }
 }
 
 pub fn is_text_field(idx: usize) -> bool {
-    idx == 15
+    idx == 14
 }
 
 pub fn is_toggle_or_enum(idx: usize) -> bool {
-    matches!(idx, 9 | 10 | 16 | 19)
+    matches!(idx, 8 | 9 | 15 | 18)
 }
 
 pub fn step_field(cfg: &mut Config, idx: usize, dir: i32) {
@@ -250,25 +243,24 @@ pub fn step_field(cfg: &mut Config, idx: usize, dir: i32) {
             cfg.turn_recall_floor = v.clamp(0.0, 1.0);
         }
         5 => cfg.turn_recall_cooldown = (cfg.turn_recall_cooldown + s).clamp(0, 50),
-        6 => cfg.max_per_session = (cfg.max_per_session + s).clamp(0, 16),
-        7 => {
+        6 => {
             let v = ((cfg.mmr_max_cos + f64::from(s) * 0.05) * 100.0).round() / 100.0;
             cfg.mmr_max_cos = v.clamp(0.0, 1.0);
         }
-        8 => {
+        7 => {
             let step = if cfg.recency_days >= 100.0 { 30.0 } else { 5.0 };
             let v = ((cfg.recency_days + f64::from(s) * step) * 10.0).round() / 10.0;
             cfg.recency_days = v.clamp(0.0, 3650.0);
         }
-        9 => cfg.cross_harness = cycle_str(&cfg.cross_harness, &CROSS_HARNESS_VALS, s),
-        10 => cfg.recall_code = i32::from(cfg.recall_code == 0),
-        11 => cfg.threads = (cfg.threads + s).clamp(1, 128),
-        12 => cfg.embed_threads = (cfg.embed_threads + s).clamp(1, 128),
-        13 => cfg.cache_percent = (cfg.cache_percent + s * 5).clamp(5, 50),
-        14 => cfg.auto_rebuild_threshold = (cfg.auto_rebuild_threshold + s * 50).clamp(50, 50000),
-        15 => {}
-        16 => cfg.backup_schedule = cycle_str(&cfg.backup_schedule, &BACKUP_SCHEDULE_VALS, s),
-        17 => {
+        8 => cfg.cross_harness = cycle_str(&cfg.cross_harness, &CROSS_HARNESS_VALS, s),
+        9 => cfg.recall_code = i32::from(cfg.recall_code == 0),
+        10 => cfg.threads = (cfg.threads + s).clamp(1, 128),
+        11 => cfg.embed_threads = (cfg.embed_threads + s).clamp(1, 128),
+        12 => cfg.cache_percent = (cfg.cache_percent + s * 5).clamp(5, 50),
+        13 => cfg.auto_rebuild_threshold = (cfg.auto_rebuild_threshold + s * 50).clamp(50, 50000),
+        14 => {}
+        15 => cfg.backup_schedule = cycle_str(&cfg.backup_schedule, &BACKUP_SCHEDULE_VALS, s),
+        16 => {
             let step = if cfg.cache_mb >= 4096 || (cfg.cache_mb == 4096 && s > 0) {
                 1024
             } else if cfg.cache_mb >= 512 || (cfg.cache_mb == 512 && s > 0) {
@@ -278,8 +270,8 @@ pub fn step_field(cfg: &mut Config, idx: usize, dir: i32) {
             };
             cfg.cache_mb = (cfg.cache_mb + s * step).clamp(0, 65536);
         }
-        18 => cfg.l3_buffer_mb = (cfg.l3_buffer_mb + s).clamp(1, 32),
-        19 => cfg.ngram_residency = cycle_str(&cfg.ngram_residency, &NGRAM_RESIDENCY_VALS, s),
+        17 => cfg.l3_buffer_mb = (cfg.l3_buffer_mb + s).clamp(1, 32),
+        18 => cfg.ngram_residency = cycle_str(&cfg.ngram_residency, &NGRAM_RESIDENCY_VALS, s),
         _ => {}
     }
 }
@@ -318,37 +310,33 @@ pub fn apply_field_text(cfg: &mut Config, idx: usize, raw: &str) -> Result<(), S
             cfg.turn_recall_cooldown = n.clamp(0, 50);
         }
         6 => {
-            let n: i32 = v.parse().map_err(|_| "expected integer 0..16")?;
-            cfg.max_per_session = n.clamp(0, 16);
-        }
-        7 => {
             let f: f64 = v.parse().map_err(|_| "expected float 0.0..1.0")?;
             if !f.is_finite() {
                 return Err("non-finite float".into());
             }
             cfg.mmr_max_cos = f.clamp(0.0, 1.0);
         }
-        8 => {
+        7 => {
             let f: f64 = v.parse().map_err(|_| "expected float 0.0..3650.0")?;
             if !f.is_finite() {
                 return Err("non-finite float".into());
             }
             cfg.recency_days = f.clamp(0.0, 3650.0);
         }
-        9 => {
+        8 => {
             if !CROSS_HARNESS_VALS.contains(&v) {
                 return Err("cross_harness must be off, project, or all".into());
             }
             cfg.cross_harness = v.to_string();
         }
-        10 => {
+        9 => {
             cfg.recall_code = match v {
                 "0" | "false" | "off" => 0,
                 "1" | "true" | "on" => 1,
                 _ => return Err("recall_code must be 0 or 1".into()),
             };
         }
-        11 => {
+        10 => {
             if v == "auto" || v == "0" {
                 let (r, _) = crate::store::Store::auto_threads();
                 cfg.threads = r;
@@ -357,7 +345,7 @@ pub fn apply_field_text(cfg: &mut Config, idx: usize, raw: &str) -> Result<(), S
                 cfg.threads = n.clamp(1, 128);
             }
         }
-        12 => {
+        11 => {
             if v == "auto" || v == "0" {
                 let (_, e) = crate::store::Store::auto_threads();
                 cfg.embed_threads = e;
@@ -366,35 +354,35 @@ pub fn apply_field_text(cfg: &mut Config, idx: usize, raw: &str) -> Result<(), S
                 cfg.embed_threads = n.clamp(1, 128);
             }
         }
-        13 => {
+        12 => {
             let n: i32 = v.parse().map_err(|_| "expected integer 5..50")?;
             cfg.cache_percent = n.clamp(5, 50);
         }
-        14 => {
+        13 => {
             let n: i32 = v.parse().map_err(|_| "expected integer 50..50000")?;
             cfg.auto_rebuild_threshold = n.clamp(50, 50000);
         }
-        15 => {
+        14 => {
             if v.len() >= 255 {
                 return Err("github_repo too long (max 254 chars)".into());
             }
             cfg.github_repo = v.to_string();
         }
-        16 => {
+        15 => {
             if !BACKUP_SCHEDULE_VALS.contains(&v) {
                 return Err("backup_schedule must be off, hourly, daily, or weekly".into());
             }
             cfg.backup_schedule = v.to_string();
         }
-        17 => {
+        16 => {
             let n: i32 = v.parse().map_err(|_| "expected integer 0..65536 MiB")?;
             cfg.cache_mb = n.clamp(0, 65536);
         }
-        18 => {
+        17 => {
             let n: i32 = v.parse().map_err(|_| "expected integer 1..32 MiB")?;
             cfg.l3_buffer_mb = n.clamp(1, 32);
         }
-        19 => {
+        18 => {
             if !NGRAM_RESIDENCY_VALS.contains(&v) {
                 return Err("ngram_residency must be ram or disk".into());
             }
@@ -413,20 +401,19 @@ pub fn field_changed(cur: &Config, saved: &Config, idx: usize) -> bool {
         3 => cur.turn_recall_budget != saved.turn_recall_budget,
         4 => (cur.turn_recall_floor - saved.turn_recall_floor).abs() > 1e-9,
         5 => cur.turn_recall_cooldown != saved.turn_recall_cooldown,
-        6 => cur.max_per_session != saved.max_per_session,
-        7 => (cur.mmr_max_cos - saved.mmr_max_cos).abs() > 1e-9,
-        8 => (cur.recency_days - saved.recency_days).abs() > 1e-9,
-        9 => cur.cross_harness != saved.cross_harness,
-        10 => cur.recall_code != saved.recall_code,
-        11 => cur.threads != saved.threads,
-        12 => cur.embed_threads != saved.embed_threads,
-        13 => cur.cache_percent != saved.cache_percent,
-        14 => cur.auto_rebuild_threshold != saved.auto_rebuild_threshold,
-        15 => cur.github_repo != saved.github_repo,
-        16 => cur.backup_schedule != saved.backup_schedule,
-        17 => cur.cache_mb != saved.cache_mb,
-        18 => cur.l3_buffer_mb != saved.l3_buffer_mb,
-        19 => cur.ngram_residency != saved.ngram_residency,
+        6 => (cur.mmr_max_cos - saved.mmr_max_cos).abs() > 1e-9,
+        7 => (cur.recency_days - saved.recency_days).abs() > 1e-9,
+        8 => cur.cross_harness != saved.cross_harness,
+        9 => cur.recall_code != saved.recall_code,
+        10 => cur.threads != saved.threads,
+        11 => cur.embed_threads != saved.embed_threads,
+        12 => cur.cache_percent != saved.cache_percent,
+        13 => cur.auto_rebuild_threshold != saved.auto_rebuild_threshold,
+        14 => cur.github_repo != saved.github_repo,
+        15 => cur.backup_schedule != saved.backup_schedule,
+        16 => cur.cache_mb != saved.cache_mb,
+        17 => cur.l3_buffer_mb != saved.l3_buffer_mb,
+        18 => cur.ngram_residency != saved.ngram_residency,
         _ => false,
     }
 }
@@ -437,7 +424,7 @@ mod tests {
     use crate::store::Store;
 
     #[test]
-    fn all_17_fields_step_and_format() {
+    fn all_19_fields_step_and_format() {
         let mut cfg = Store::default_config();
         for idx in 0..CONFIG_FIELD_COUNT {
             let before = format_field(&cfg, idx);
@@ -445,12 +432,12 @@ mod tests {
             step_field(&mut cfg, idx, 1);
             step_field(&mut cfg, idx, -1);
         }
-        assert!(apply_field_text(&mut cfg, 15, "acme/my-private-memories").is_ok());
+        assert!(apply_field_text(&mut cfg, 14, "acme/my-private-memories").is_ok());
         assert_eq!(cfg.github_repo, "acme/my-private-memories");
-        assert!(apply_field_text(&mut cfg, 9, "project").is_ok());
+        assert!(apply_field_text(&mut cfg, 8, "project").is_ok());
         assert_eq!(cfg.cross_harness, "project");
-        assert!(apply_field_text(&mut cfg, 16, "weekly").is_ok());
+        assert!(apply_field_text(&mut cfg, 15, "weekly").is_ok());
         assert_eq!(cfg.backup_schedule, "weekly");
-        assert!(apply_field_text(&mut cfg, 16, "bogus").is_err());
+        assert!(apply_field_text(&mut cfg, 15, "bogus").is_err());
     }
 }

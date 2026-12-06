@@ -191,7 +191,8 @@ reg_dump_tab() {
     grep -q 'L3 Hot Q4' "$w/dump-embedding.txt" || return 1
     grep -q 'Query' "$w/dump-recall.txt" || return 1
     grep -q 'Query' "$w/dump-search.txt" || return 1
-    grep -q 'config.ini Fields (20 parameters)' "$w/dump-config.txt" || return 1
+    grep -q 'config.ini Fields (19 parameters)' "$w/dump-config.txt" || return 1
+    if grep -q 'max_per_session' "$w/dump-config.txt"; then return 1; fi
     grep -q 'Live Hook Monitor' "$w/dump-hooks.txt" || return 1
     grep -q 'LIVE TOKEN & CONTEXT AUGMENTATION STREAM' "$w/dump-inspect.txt" || return 1
     grep -q 'LIVE TOKEN & CONTEXT AUGMENTATION STREAM' "$w/dump-dti.txt" || return 1

@@ -54,11 +54,10 @@ void xksm_config_defaults(xksm_config *cfg)
     cfg->turn_recall_min = 1;
     cfg->turn_recall_max = 8;
     cfg->turn_recall_k = 0;
-    cfg->turn_recall_budget = 4800;
-    cfg->turn_recall_floor = 0.008;
+    cfg->turn_recall_budget = 4096;
+    cfg->turn_recall_floor = 0.05;
     cfg->turn_recall_cooldown = 0;
-    cfg->max_per_session = 2;
-    cfg->mmr_max_cos = 0.90;
+    cfg->mmr_max_cos = 0.95;
     cfg->recency_days = 30.0;
     snprintf(cfg->cross_harness, sizeof cfg->cross_harness, "off");
     cfg->recall_code = 1;
@@ -67,7 +66,7 @@ void xksm_config_defaults(xksm_config *cfg)
     cfg->cache_mb = XKSM_CACHE_MB_DEFAULT;
     cfg->l3_buffer_mb = XKSM_L3_MB_DEFAULT;
     snprintf(cfg->ngram_residency, sizeof cfg->ngram_residency, "disk");
-    cfg->auto_rebuild_threshold = 500;
+    cfg->auto_rebuild_threshold = 250;
     cfg->github_repo[0] = 0;
     snprintf(cfg->backup_schedule, sizeof cfg->backup_schedule, "off");
 }
@@ -116,13 +115,11 @@ static void apply_kv(xksm_config *c, const char *k, const char *v)
     else if (!strcmp(k, "turn_recall_budget"))
         c->turn_recall_budget = clamp_int(atoi(v), 400, 32000);
     else if (!strcmp(k, "turn_recall_floor"))
-        c->turn_recall_floor = clamp_dbl(atof(v), 0.0, 1.0, 0.008);
+        c->turn_recall_floor = clamp_dbl(atof(v), 0.0, 1.0, 0.05);
     else if (!strcmp(k, "turn_recall_cooldown"))
         c->turn_recall_cooldown = clamp_int(atoi(v), 0, 50);
-    else if (!strcmp(k, "max_per_session"))
-        c->max_per_session = clamp_int(atoi(v), 0, 16);
     else if (!strcmp(k, "mmr_max_cos"))
-        c->mmr_max_cos = clamp_dbl(atof(v), 0.0, 1.0, 0.90);
+        c->mmr_max_cos = clamp_dbl(atof(v), 0.0, 1.0, 0.95);
     else if (!strcmp(k, "recency_days"))
         c->recency_days = clamp_dbl(atof(v), 0.0, 3650.0, 30.0);
     else if (!strcmp(k, "cross_harness")) {
@@ -232,7 +229,6 @@ xksm_status xksm_config_load(xksm_config *cfg)
     if ((e = getenv("XKSM_TURN_RECALL_FLOOR")) && *e) apply_kv(cfg, "turn_recall_floor", e);
     if ((e = getenv("XKSM_INJECT_COOLDOWN")) && *e) apply_kv(cfg, "turn_recall_cooldown", e);
     if ((e = getenv("XKSM_TURN_RECALL_COOLDOWN")) && *e) apply_kv(cfg, "turn_recall_cooldown", e);
-    if ((e = getenv("XKSM_MAX_PER_SESSION")) && *e) apply_kv(cfg, "max_per_session", e);
     if ((e = getenv("XKSM_MMR_MAX_COS")) && *e) apply_kv(cfg, "mmr_max_cos", e);
     if ((e = getenv("XKSM_RECENCY_DAYS")) && *e) apply_kv(cfg, "recency_days", e);
     if ((e = getenv("XKSM_CROSS_HARNESS")) && *e) apply_kv(cfg, "cross_harness", e);
@@ -285,7 +281,6 @@ xksm_status xksm_config_save(const xksm_config *cfg)
                      "turn_recall_budget = %d\n"
                      "turn_recall_floor = %.4f\n"
                      "turn_recall_cooldown = %d\n"
-                     "max_per_session = %d\n"
                      "mmr_max_cos = %.2f\n"
                      "recency_days = %.1f\n"
                      "cross_harness = %s\n"
@@ -303,10 +298,9 @@ xksm_status xksm_config_save(const xksm_config *cfg)
                      clamp_int(cfg->turn_recall_max, 1, 32),
                      clamp_int(cfg->turn_recall_k, 0, 32),
                      clamp_int(cfg->turn_recall_budget, 400, 32000),
-                     clamp_dbl(cfg->turn_recall_floor, 0.0, 1.0, 0.008),
+                     clamp_dbl(cfg->turn_recall_floor, 0.0, 1.0, 0.05),
                      clamp_int(cfg->turn_recall_cooldown, 0, 50),
-                     clamp_int(cfg->max_per_session, 0, 16),
-                     clamp_dbl(cfg->mmr_max_cos, 0.0, 1.0, 0.90),
+                     clamp_dbl(cfg->mmr_max_cos, 0.0, 1.0, 0.95),
                      clamp_dbl(cfg->recency_days, 0.0, 3650.0, 30.0),
                      cfg->cross_harness[0] ? cfg->cross_harness : "off",
                      cfg->recall_code ? 1 : 0,

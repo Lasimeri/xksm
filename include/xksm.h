@@ -753,21 +753,20 @@ int xksm_file_enc_mode(const char *path);
 
 /* ---- Persistent Configuration (~/.config/xks-memory/config.ini) -------------------------- */
 typedef struct xksm_config {
-    int turn_recall_min;         /* 1..20, default 2 */
+    int turn_recall_min;         /* 1..20, default 1 */
     int turn_recall_max;         /* 1..32, default 8 */
     int turn_recall_k;           /* 0 = dynamic, >0 = fixed K */
-    int turn_recall_budget;      /* 400..32000, default 2400 */
-    double turn_recall_floor;    /* default 0.008 */
-    int turn_recall_cooldown;    /* 0..50, default 4 */
-    int max_per_session;         /* 0..16, default 2 */
-    double mmr_max_cos;          /* 0.0..1.0, default 0.90 */
+    int turn_recall_budget;      /* 400..32000, default 4096 */
+    double turn_recall_floor;    /* default 0.0500 */
+    int turn_recall_cooldown;    /* 0..50, default 0 */
+    double mmr_max_cos;          /* 0.0..1.0, default 0.95 */
     double recency_days;         /* 0.0..3650.0, default 30.0 */
     char cross_harness[16];      /* "off", "project", "all" */
     int recall_code;             /* 1 = recall relevant code + verbal turns (default), 0 = verbal only */
     int threads;                 /* 0 = auto-scale (up to 64 cores), 1..128 explicit */
     int embed_threads;           /* 0 = auto-scale (up to 128 threads), 1..128 explicit */
     int cache_percent;           /* 5..50, default 25 */
-    int auto_rebuild_threshold;  /* 50..50000, default 500 */
+    int auto_rebuild_threshold;  /* 50..50000, default 250 */
     char github_repo[256];       /* optional OWNER/REPO */
     char backup_schedule[32];    /* "off", "hourly", "daily", "weekly" */
     int cache_mb;                /* host RAM memory buffer in MiB (0 = unlimited, default 256) */
