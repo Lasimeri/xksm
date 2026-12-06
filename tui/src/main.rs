@@ -3646,9 +3646,9 @@ fn draw_config(scr: &mut Screen, a: &mut App, area: Rect) {
     scr.boxed(
         info,
         &format!(
-            "Persistent Configuration ({})  {}",
+            "Persistent Configuration {}  ({})",
+            if dirty { "[UNSAVED CHANGES - press s to save]" } else { "[SAVED]" },
             a.config_path,
-            if dirty { "[UNSAVED CHANGES - press s to save]" } else { "[SAVED]" }
         ),
         if dirty { Style::fg(YELLOW) } else { BORDER },
     );
