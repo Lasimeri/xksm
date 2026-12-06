@@ -44,9 +44,11 @@ vector search, native Okapi BM25, and multi-order / Infini-gram n-gram matching.
 ║  └──────────────────┬──────────────────────┘     └──────────────────┬───────────────────┘  ║
 ║                     └───────────────────────┬───────────────────────┘                      ║
 ║                                             ▼                                              ║
-║  ┌─ Per-Token N-Gram Augmentation (src/retrieval/stream.c + cli/harness.c: ptok_*) ─────┐  ║
-║  │ Streams [a-z0-9_] tokens against infini.idx + tail tier; gates k>=3, occ<=8;         │  ║
-║  │ deduplicates identical bodies (FNV-1a 64); enforces <= 9,500-char hook budget        │  ║
+║  ┌─ Per-Token N-Gram Augmentation (Phase 18: stream.c + cli/harness.c: ptok_*) ─────────┐  ║
+║  │ 1. Anchor & Dual-Cosine Gate: stopword/timestamp LUT + L2 ptok_vec_cos + echo filter │  ║
+║  │ 2. Micro-Span Slicing: +-240..360 B aligned spans + [full: mem_XXXXXX] + U(t_i) trim │  ║
+║  │ 3. KV Session Ledger & B*(q): once-per-session dedup, LOW<=600/MED<=1600/HIGH<=3000B │  ║
+║  │ 4. Tiered Injection: aligned span (>=0.40), gloss/demand (0.26..0.40), drop (<0.26)  │  ║
 ║  └──────────────────────────────────────────┬───────────────────────────────────────────┘  ║
 ║                                             ▼                                              ║
 ║                       <xks-memory-reference> block injected into agent                     ║
@@ -68,8 +70,10 @@ Every runtime binary (`xksm`, `xksm-tui`, `libxksm.a`) is pure C17 + zero-depend
 | **Semantic Embeddings** | `src/semantic/semantic.c`, `port.c`, `src/vector/*` | Host-local PPMI + randomized SVD word/bigram embeddings (`vocab.f16`) fused with character 3..5-gram SGD subword embeddings (`ngrams.f16`, strictly IEEE-754 F16, never Q4) and multi-order word n-grams (`mgrams.f16`). |
 | **Memory Lifecycle & Mirrors** | `src/memory/memory.c`, `lifecycle.c`, `src/core/mirror.c`, `session.c` | Deduplicated ingestion, supersession lineage (`supersede` / `lineage`), state transitions, consolidation, physical zero-overwrite secure delete on `text.slab`, and atomic (`temp + fsync + rename`) plain-text `.md` mirroring in `~/XKS-memories/`. |
 | **Post-Quantum Crypto & Backup** | `src/core/crypto.c`, `backup.c`, `sha256.c`, `verify.c` | Pure C17 FIPS 203 `ML-KEM-1024` + RFC 8439 `ChaCha20-Poly1305` (AVX2 8-block SIMD) + FIPS 202 `SHA3-512` (`XKSMENC3` container) over `.art` snapshots (`ARTARC01`), with private GitHub `<owner>/<repo>-keys` escrow. |
-| **Harnesses, Hooks & MCP** | `cli/harness.c`, `cli/main.c` | Pre-hook / post-hook / tool-hook handlers for Claude Code, Antigravity (`agy`), `omp`, Codex CLI, and Cursor; JSON-RPC MCP stdio server; dual-pool (verbal + code) budget allocation; concurrent disk n-gram worker; per-token block quality gates. |
-| **9-Tab Terminal UI** | `tui/src/main.rs`, `store.rs`, `ffi.rs`, `config_ui.rs`, `term.rs` | Zero-crate Rust TUI linked directly to `libxksm.a`: live Engine/L3/RAM/Disk/SIMD/Infini-Gram/Hook telemetry, memory browser, session manager, config editor, and encrypted backup/restore/decrypt workflows. |
+| **Closed-Loop Token Optimizer** | `src/opt/optimizer.c`, `src/retrieval/stream.c` | Statistical prompt compression `U(t_i)` protecting constraints/negation/numbers, JetBrains/ACON tool observation masking, calibrated `B*(q)` reasoning budget classification (`512` / `2,048` / `8,192`), speculative prefetch staging, and 5-signal PTECA output recurrence detection. |
+| **Zero-F16C BF16 `d1` Runner** | `src/d1/d1_gguf.c`, `d1_tok.c`, `d1_forward.c`, `d1_kernels.c` | Pure C17 zero-copy GGUF BF16 loader, GPT-2 byte-level BPE tokenizer, 24-layer LFM3 forward pass, and BLIS-packed AVX2+FMA3 BF16->FP32 shift-convert kernels (`201.3 tok/s`, zero F16C, SSE3 fallback) for async garbage-vs-signal calibration (`xksm d1-decide`, `xksm d1-worker`). |
+| **Harnesses, Hooks, HTTP & MCP** | `cli/harness.c`, `cli/main.c`, `src/api/http_server.c` | Pre-hook / post-hook / tool-hook handlers for Claude Code, Antigravity (`agy`), `omp` (with immutable KV-safe context ledger), Codex CLI, and Cursor; JSON-RPC MCP stdio server; local loopback HTTP API (`xksm serve --http`); dual-pool (verbal + code) budget allocation; concurrent disk n-gram worker; Phase 18 intelligent per-token micro-span augmentation. |
+| **9-Tab Terminal UI (`dti-v`)** | `tui/src/main.rs`, `store.rs`, `ffi.rs`, `config_ui.rs`, `term.rs`, `dti/` | Zero-crate Rust TUI linked directly to `libxksm.a`: live Engine/L3/RAM/Disk/SIMD/Infini-Gram telemetry, memory browser, session manager, config editor, encrypted backup/restore/decrypt workflows, and Tab 9 (`9 Inspect`) 7-view Deep Token Inspection (`Live`, `Dossier`, `KV`, `Telem`, `Exp`, `Flow`, `Opt/Rec`). |
 
 ---
 
@@ -94,7 +98,7 @@ Every runtime binary (`xksm`, `xksm-tui`, `libxksm.a`) is pure C17 + zero-depend
 | Tier | Default Budget | Config / Env | What It Governs |
 |---|---|---|---|
 | **Tier-0 L3-Hot** | `8 MiB` (`1..32 MiB`) | `l3_buffer_mb` / `XKSM_L3_MB` | Software-budgeted hot Q4 vector prefetch window (`art_set_l3_budget`) and Tier-0 hot token/record cache (`xksm__cache_set_l3_limit`). |
-| **Tier-1 Host RAM** | `256 MiB` (`0` = uncapped) | `cache_mb` / `XKSM_CACHE_MB` | Explicitly accounted per-handle record cache (`cache.c`). |
+| **Tier-1 Host RAM** | `256 MiB` (configurable to `4..16 GiB`, `0` = uncapped) | `cache_mb` / `XKSM_CACHE_MB` | Explicitly accounted per-handle record cache (`cache.c`) + cross-process `cache.shm` shared-memory slab. |
 | **On-Disk Artichoke DB** | Unlimited (NVMe / SSD) | `~/XKS-memories/.index/agents.art/` | Authoritative binary slabs (`vectors.*`, `text.slab`, `lex.inv`, `vocab.f16`, `ngrams.f16`, `mgrams.f16`, `infini.idx`), mapped via `mmap` and served through the OS page cache. |
 | **F16 N-Gram Residency** | `disk` (default) or `ram` | `ngram_residency` | Controls whether `ngrams.f16` / `mgrams.f16` stay NVMe disk-mapped (enabling concurrent `turn_ngram_worker` recall and uncapped dynamic growth) or are copied into RAM. **Q4 Database with F16 N-Gram Repair:** all memory vectors scan at Q4 (`vectors.q4`, or Binary -> Q4 above `500k`) so all n-grams (uni, bi, tri, quad, char `3..5`-gram, and Infini-gram) stay strictly **IEEE-754 F16** (never Q4) to repair Q4 quantization accuracy loss during recall. |
 
@@ -122,7 +126,11 @@ Artichoke database and update derived indexes.
 | `xksm lex-rebuild [store]` | Rebuild the native Okapi BM25 inverted index (`lex.inv`). |
 | `xksm vec-quant [store]` | Rebuild orthogonal-rotated Q4 and 1-bit binary vector slabs from canonical F16. |
 | `xksm sync-md` | Reconcile plain-text `.md` files in `~/XKS-memories/` with Artichoke. |
-| `xksm login-build [--warm-ram]` | Full login sync + index update + optional RAM warmup (invoked by systemd user service). |
+| `xksm login-build [--warm-ram] [--realtime]` | Full login sync + index update + optional RAM warmup / real-time dynamic expansion (invoked by systemd user service). |
+| `xksm stream [--harness H] [--session S]` | Real-time per-token streaming Infini-gram + PTECA recurrence processor (`JSONL` per committed token). |
+| `xksm opt` | Inspect closed-loop token optimizer telemetry (`U(t_i)`, observation masking, `B*(q)` distribution, recurrence). |
+| `xksm d1-decide` / `xksm d1-worker` | Run zero-F16C AVX2+FMA3 BF16 `d1` relevance classification or drain the async correction queue. |
+| `xksm serve --http 127.0.0.1:PORT` | Local loopback HTTP API (`/health`, `/stats`, `/recall`, `/search`, `/remember`, `/supersede`, `as_of`). |
 
 ### Search, Recall, and Inspection
 | Command | Function |
@@ -166,11 +174,16 @@ Artichoke database and update derived indexes.
 |---|---|---|
 | `XKSM_HOME` | `~/XKS-memories` | Root directory for plain-text `.md` mirrors and `.index/agents.art/`. |
 | `XKSM_L3_MB` | `8` (`1..32`) | Tier-0 L3-hot vector prefetch and hot record cache budget in MiB. |
-| `XKSM_CACHE_MB` | `256` | Tier-1 RAM record cache byte ceiling in MiB (`0` = uncapped). |
+| `XKSM_CACHE_MB` | `256` (up to `4096..16384`) | Tier-1 RAM record cache byte ceiling in MiB (`0` = uncapped). |
 | `XKSM_PARALLEL_NGRAM` | `1` (on disk stores) | Set `0` to disable the concurrent disk n-gram worker thread in hooks. |
-| `XKSM_PTOK_MIN_K` | `3` | Minimum token length for per-token n-gram block injection. |
-| `XKSM_PTOK_MAX_OCC` | `8` | Maximum corpus occurrences for per-token n-gram injection (drops boilerplate). |
-| `XKSM_PTOK_CHARS` | `9500` | Maximum character budget for hook context injection (`<= 9500`). |
+| `XKSM_PTOK_MIN_K` | `3` | Minimum token length for per-token n-gram anchor matching. |
+| `XKSM_PTOK_MAX_OCC` | `8` | Maximum corpus occurrences for per-token n-gram anchors (drops boilerplate). |
+| `XKSM_PTOK_SLICE` | `1` | `1` = token-aligned micro-spans (`+-240..360 B` + `[full: mem_XXXXXX]`); `0` = legacy complete memories (`>= 2,048 B` floor). |
+| `XKSM_PTOK_TIER_MODE` | `gloss` | Tier-2 confidence (`0.26..0.40`) policy: `gloss` (`<= 120 B` 1-line summary) or `demand` (`0 B` local stage, promote on recurrence). |
+| `XKSM_PTOK_CROSS_DEDUP` | `1` | Exclude `mem_id`s already emitted by `hook-context` or verified reasoning reuse (`0` disables). |
+| `XKSM_PTOK_SESSION_DEDUP` | `1` | Persist `ptok_session_seen` in Artichoke KV so same-session turns never re-inject resident spans (reset on compaction). |
+| `XKSM_PTOK_MIN_LOCAL_COS` / `MIN_TURN_COS` | `0.22` / `0.24` | Dual-cosine anti-polysemy floors (`ptok_vec_cos()` L2-normalized span + turn similarity). |
+| `XKSM_PTOK_CHARS` | adaptive `B*(q)` | Explicit byte cap override; when unset, coupled to `B*(q)` (`LOW <= 600 B`, `MED <= 1,600 B`, `HIGH <= 3,000 B`). |
 | `XKSM_FORCE_F16` | unset | Force exact F16 vector scans regardless of store size. |
 
 ---

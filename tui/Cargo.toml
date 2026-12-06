@@ -1,6 +1,6 @@
 [package]
 name = "xksm-tui"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Terminal interface for XKS-Memory: sessions, recall and search, memories, embedding state, backup (std only, no terminal crates)"

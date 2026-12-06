@@ -1,7 +1,7 @@
 {
   "name": "xks-memory",
   "displayName": "XKS-Memory",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "description": "Offline local long-term memory for AGY: uses pre-calculated vocab vectors to inject context-relevant prior-session memories on every agentic turn, records every turn locally, and exposes recall/search/remember/sessions/stats MCP tools.",
   "author": {
     "name": "Lasimeri",

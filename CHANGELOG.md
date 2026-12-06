@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.0 - 2026-12-06
+
+**Production v1.0.0 Release: Phase 18 Intelligent Per-Token Augmentation & KV-Cache Preservation (`-95.0%` Live KV Bloat Reduction), Closed-Loop Token Optimizer (`U(t_i)` Prompt Compression + JetBrains/ACON Tool Observation Masking + `B*(q)` Adaptive Reasoning Budget + 5-Signal PTECA Recurrence), Integrated 7-View Deep Token Inspection (`dti-v`) in TUI Tab 9 (`9 Inspect`), Cross-Process `cache.shm` Slab & `4 GiB` Real-Time Dynamic DB Expansion, Uncapped Session Recall Defaults, and BLIS-Packed AVX2+FMA3 BF16 `d1` Runner (`201.3 tok/s`).**
+
+### Major Changes Since `v0.9.0`
+
+- **Phase 18: Intelligent Per-Token Augmentation & KV-Cache Preservation (`d89b9fc`, `cli/harness.c`, `tests/cli_harness.sh`)**:
+  - **Pillar 1 (Information-Theoretic Anchor Gate & Dual-Cosine Filter):** Consumes `stream.c` unigram frequency (`uni_occ`), Infini-gram probability (`inf_prob`), and per-position cosine (`mem_cos[i]`); filters stopwords, timestamps, and boilerplate via branchless LUTs; enforces L2-normalized `ptok_vec_cos()` (fixing cosine collapse on unnormalized `xksm_semantic_embed()` vectors) across both local span alignment (`span_cos >= 0.22`) and span-blended turn alignment (`eff_turn >= 0.24`); blocks zero-information verbatim prompt echoes; ranks via composite `local * turn * log2(1 + k) * IDF * recency`.
+  - **Pillar 2 (Token-Neighborhood Micro-Span Alignment & Slicing):** Locates the exact matched `k`-gram byte offset inside each memory, snaps a tight `+-240..360 B` line/sentence micro-span tagged with `[full: mem_XXXXXX]` for lossless MCP retrieval, builds on-the-fly 128-dim `vocab.f16` span vectors, passes spans `> 320 B` through `xksm_compress_context()`, and preserves legacy complete-memory mode via `XKSM_PTOK_SLICE=0` (`>= 2,048 B` floor).
+  - **Pillar 3 (KV-Cache Session Ledger & `B*(q)` Adaptive Budget):** Excludes `hook-context` `shown_ids` and verified `reuse_id` (`XKSM_PTOK_CROSS_DEDUP=1`), persists once-per-session `ptok_session_seen` in Artichoke KV (reset on `PreCompact` / compaction), caps every anchor to `<= 1` span, and couples payload ceilings to `xksm_estimate_budget()` (`LOW <= 600 B`, `0 B` on verified reuse; `MED <= 1,600 B`; `HIGH <= 3,000 B`).
+  - **Pillar 4 (Tiered Confidence Injection):** High confidence (`>= 0.40`) emits aligned micro-spans; medium confidence (`0.26..0.40`) emits compact `<= 120 B` micro-glosses (`XKSM_PTOK_TIER_MODE=gloss`) or stages silently at `0 B` (`XKSM_PTOK_TIER_MODE=demand`) and promotes on entity recurrence; low confidence drops silently.
+  - **Live 180k+ Store Interleaved CoW Verdict (`2567b2f` vs `d89b9fc`, 6 `PreTurn` probes):** Total payload cut from `27,500 B` (`66` hits) to `1,381 B` (`2` surgical hits), a **`-95.0%`** KV bloat reduction with `100.0%` elimination of stopword/timestamp noise and same-session repeat spam.
+- **Closed-Loop Token Optimizer & 5-Signal PTECA Recurrence (`bd5aea9`, `2567b2f`, `src/opt/optimizer.c`, `src/retrieval/stream.c`)**:
+  - Added model-free statistical prompt compression `U(t_i) = a*R + b*N + g*I + d*C - l*D` protecting constraints, negation, identifiers, and numbers; JetBrains/ACON tool observation masking retaining complete outputs in Artichoke while transmitting compact structured summaries (`95.9%` live cut observed in Tab 9); calibrated `B*(q) = min_b { b : P_hat(success | q, b) >= tau }` budget classifier (`LOW 512` / `MED 2,048` / `HIGH 8,192`); predictive speculative evidence prefetch cache; and 5-signal PTECA output recurrence detection.
+  - Added `xksm opt` CLI inspection/benchmark subcommand and full `test_optimizer` suite.
+- **Integrated 7-View Deep Token Inspection (`dti-v`) in TUI Tab 9 (`bd5aea9`, `cce7fb3`, `tui/src/dti/`)**:
+  - Upgraded Tab 9 (`9 Inspect`) with all 7 passive read-only `dti-v` views (`1 Live`, `2 Dossier`, `3 KV`, `4 Telem`, `5 Exp`, `6 Flow`, `7 Opt/Rec`), `ARTTLM01` v4 hook-ring decoding (`Aug 64/64`), per-token micro-span F16 vector decoding, RFC 8259 redacted JSONL export (`0` plaintext leaks), and `--dump-tab opt` CLI verification.
+- **Cross-Process `cache.shm` Slab, `4 GiB` RAM Cache & Real-Time Dynamic Expansion (`bfbc426`, `2567b2f`)**:
+  - Added cross-process `cache.shm` shared-memory slab, unlocked `4 GiB` (`4096 MiB`) RAM cache capacity (up to `16 GiB` expanded mode), added `xksm login-build --realtime` dynamic slot-delta expansion (`art_infini_indexed_slots()`), and integrated BLIS-packed AVX2+FMA3 BF16 `d1` kernels (`201.3 tok/s`, zero F16C) with systemd user units `xksm-d1-worker.{service,timer}`.
+- **Uncapped Session Recall Defaults (`d58a206`, `src/core/config.c`, `cli/harness.c`)**:
+  - Removed the `max_per_session = 2` bottleneck and updated recall defaults (`turn_recall_min = 1`, `turn_recall_max = 8`, `turn_recall_budget = 4096`, `turn_recall_floor = 0.05`, `turn_recall_cooldown = 0`, `mmr_max_cos = 0.95`, `auto_rebuild_threshold = 250`).
+
 ## 0.9.0 - 2026-12-05
 
 **Unbounded Linear-Time SA-IS Infini-Gram Engine (`infini.idx` v2), Full PTECA Cache-Safe Immutable Context Ledger (`omp` + Hook Event v4 + `.ledger` Hash Audit + `xksm stream`), Zero-F16C AVX2+FMA3 BF16 `d1` CPU Decision Runner, Calibrated `d1` Garbage Filter (`T_d1 = 0.72`), Model-Free Adaptive Retrieval Controller, Expanded `4..16 GiB` Q4 Cache Mode, Uncapped Ingest with `65,536`-Token Log-Decay Outbound Injection, and Local Loopback HTTP API.**

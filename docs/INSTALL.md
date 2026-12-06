@@ -10,7 +10,7 @@ same steps rebuild a machine whose local copy was lost.
 |---|---|---|
 | The program (C library, `xksm` CLI, `xksm-tui`, optional `artichoke` tool, agent integrations) | this repository; installed to `~/.local` (or `--prefix DIR`) | a clone of the repository (this guide) |
 | Configuration | `~/.config/xks-memory/config.ini` (shared across CLI, hooks, MCP, and `xksm-tui` Tab 8) | recreated with defaults or edited in `xksm-tui` Tab `8 Config & Tuning` |
-| Your memories | `~/XKS-memories/` (`$XKSM_HOME`, mode `700`): `.index/agents.art/` is the zero-SQLite Artichoke MVCC authoritative store (`super.0`/`super.1`, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `vectors.q4`, `vectors.q4n`, `vectors.bin`, `vocab.f16`, `ngrams.f16`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `lex.inv`, `lineage.idx`, `telemetry.bin`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`), with unlimited on-disk growth; `HARNESS/DATE_SESSION/*.md` are readable mirrors of each turn; `.backups/` holds single-file `.art` snapshots (mode `600`); `.exports/` holds plain or CNSA 2.0 encrypted disk exports (mode `600`) | a verified `.art` backup (`xksm backup` or `xksm backup --github` + `-keys` escrow); never in the repository |
+| Your memories | `~/XKS-memories/` (`$XKSM_HOME`, mode `700`): `.index/agents.art/` is the zero-SQLite Artichoke MVCC authoritative store (`super.0`/`super.1`, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `vectors.q4`, `vectors.q4n`, `vectors.bin`, `vocab.f16`, `ngrams.f16`, `mgrams.f16`, `infini.idx`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `lex.inv`, `lineage.idx`, `telemetry.bin`, `cache.shm`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`), with unlimited on-disk growth; `HARNESS/DATE_SESSION/*.md` are readable mirrors of each turn; `.backups/` holds single-file `.art` snapshots (mode `600`); `.exports/` holds plain or CNSA 2.0 encrypted disk exports (mode `600`) | a verified `.art` backup (`xksm backup` or `xksm backup --github` + `-keys` escrow); never in the repository |
 | The semantic port (optional) | the `.port` file recorded in the store (`xksm port`), typically outside both | a copy of the file, or rebuilt (section 7) |
 
 ## 2. Requirements
@@ -52,7 +52,7 @@ Windows is not supported.
 ```sh
 git clone https://github.com/Lasimeri/xksm
 cd xksm
-git checkout v0.6.0              # a release tag, or stay on main
+git checkout v1.0.0              # a release tag, or stay on main
 tools/install.sh
 ```
 
@@ -79,10 +79,10 @@ can also wire, pause, or uninstall any harness interactively from `xksm-tui` Tab
 Check the installation:
 
 ```sh
-xksm version                     # xksm 0.6.0
+xksm version                     # xksm 1.0.0
 xksm doctor                      # binary, F16 SIMD tier, store permissions, and agent hooks
 xksm verify                      # recompute every SHA-256 + SHA3-512 of the store
-xksm-tui                         # 9-tab self-sufficient terminal interface (with live Engine & Hooks monitor)
+xksm-tui                         # 9-tab self-sufficient terminal interface (with Engine & 7-view Inspect monitor)
 ```
 
 ## 4. Migrating from a legacy SQLite store (`artichoke`)
@@ -175,9 +175,10 @@ Supported keys (19 parameters):
 `turn_recall_min`, `turn_recall_max`, `turn_recall_k`, `turn_recall_budget`,
 `turn_recall_floor`, `turn_recall_cooldown`, `mmr_max_cos`, `recency_days`,
 `cross_harness` (`off|project|all`), `recall_code` (`0|1`), `threads`, `embed_threads`,
-`cache_percent`, `cache_mb` (`256` MiB host RAM buffer), `l3_buffer_mb` (`8` MiB strict L3 hot
-vector buffer), `ngram_residency` (`ram|disk`, always IEEE-754 F16), `auto_rebuild_threshold`,
-`github_repo`, `backup_schedule`.
+`cache_percent`, `cache_mb` (`256` MiB default, expandable to `4096..16384` MiB), `l3_buffer_mb` (`8` MiB strict L3 hot
+vector buffer), `ngram_residency` (`disk|ram`, always IEEE-754 F16), `auto_rebuild_threshold`,
+`github_repo`, `backup_schedule`. Systemd user units installed by `tools/install.sh`:
+`xksm-login-build.service` (enabled on login) and optional `xksm-d1-worker.{service,timer}`.
 
 ## 8. The semantic port (optional)
 
@@ -238,5 +239,5 @@ or memories):
 ```sh
 tests/install_smoke.sh
 tools/release-check.sh
-tools/release-check.sh --tag v0.6.0 https://github.com/Lasimeri/xksm
+tools/release-check.sh --tag v1.0.0 https://github.com/Lasimeri/xksm
 ```

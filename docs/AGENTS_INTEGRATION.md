@@ -28,7 +28,7 @@ Source: `cli/harness.c`, `src/core/session.c`, `src/core/config.c`, `integration
 | Item | Path |
 |---|---|
 | Root | `$XKSM_HOME`, else `~/XKS-memories` (mode `700`) |
-| Store | `$XKSM_STORE`, else `ROOT/.index/agents.art/` (Artichoke zero-SQLite MVCC directory store, mode `700` dir / `600` slabs, unlimited on-disk growth: `super.0`/`super.1` SHA3-512 superblocks, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `vectors.q4`, `vectors.q4n`, `vectors.bin`, `vocab.f16`, `ngrams.f16`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `lex.inv`, `lineage.idx`, `telemetry.bin`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`) |
+| Store | `$XKSM_STORE`, else `ROOT/.index/agents.art/` (Artichoke zero-SQLite MVCC directory store, mode `700` dir / `600` slabs, unlimited on-disk growth: `super.0`/`super.1` SHA3-512 superblocks, `meta_hot.idx`, `meta_ext.idx`, `hashes.idx`, `vectors.f16`, `vectors.q4`, `vectors.q4n`, `vectors.bin`, `vocab.f16`, `ngrams.f16`, `mgrams.f16`, `infini.idx`, `text.slab`, `sources.{idx,slab}`, `source_meta.slab`, `lex.inv`, `lineage.idx`, `telemetry.bin`, `cache.shm`, `ns.tbl`, `models.tbl`, `sessions.idx`, `kv.bin`, `events.log`, `lock`) |
 | Config | `~/.config/xks-memory/config.ini` (shared across CLI, hooks, MCP, and `xksm-tui` Tab 8) |
 | Session mirrors | `ROOT/HARNESS/YYYY-MM-DD_HHMMSS_SESSION/`: `session.md` and one `YYYY-MM-DD_HH-MM-SS.mmm_ROLE_SHA8.md` per turn (mode `600`). Rebuilt via `xksm mirror`; disabled with `XKSM_MIRROR=0`; audited via `xksm verify`. |
 | Local backups | `ROOT/.backups/` (mode `700`): single-file `.art` (`ARTARC01` + `SHA3-512` trailer, mode `600`) snapshots written by `xksm backup` or `xksm-tui` Tab `6 Backup, CNSA 2.0 & Sync`. |
@@ -48,9 +48,9 @@ interactively inside `xksm-tui` Tab `8 Config & Tuning`:
 
 | `config.ini` key | Env override | Purpose |
 |---|---|---|
-| `turn_recall_min` | `XKSM_TURN_K_MIN` | Minimum dynamic per-turn recall hits |
-| `turn_recall_max` | `XKSM_TURN_K_MAX` | Maximum dynamic per-turn recall hits |
-| `turn_recall_k` | `XKSM_TURN_RECALL_K` | Pin fixed per-turn recall hit count (`min = max`) |
+| `turn_recall_min` | `XKSM_TURN_K_MIN` | Minimum dynamic per-turn recall hits (default `1`) |
+| `turn_recall_max` | `XKSM_TURN_K_MAX` | Maximum dynamic per-turn recall hits (default `8`) |
+| `turn_recall_k` | `XKSM_TURN_RECALL_K` | Pin fixed per-turn recall hit count (`0` = dynamic scaling) |
 | `turn_recall_budget` | `XKSM_TURN_CHARS` | Character budget ceiling for injected turn context (default `4096`) |
 | `turn_recall_floor` | `XKSM_TURN_RECALL_FLOOR` | Minimum fused RRF score floor for mid-turn recall (default `0.0500`) |
 | `turn_recall_cooldown` | `XKSM_INJECT_COOLDOWN` | Per-session repeat-injection cooldown in turns (`0` = off, default `0`) |
@@ -58,15 +58,17 @@ interactively inside `xksm-tui` Tab `8 Config & Tuning`:
 | `recency_days` | `XKSM_RECENCY_DAYS` | Temporal recency weighting horizon in days (default `30`) |
 | `cross_harness` | `XKSM_CROSS_HARNESS` | `off` (strict isolation), `project` (same `cwd`), or `all` (dialogue across harnesses) |
 | `recall_code` | `XKSM_RECALL_CODE` | `1` (default) recalls verbal + own-harness code-bearing `-trace` memories with preserved indentation; `0` verbal only |
-| `threads` | `XKSM_THREADS` | Recall worker pool threads (`1..128`, default `4`) |
-| `embed_threads` | `XKSM_EMBED_THREADS` | Embedding worker pool threads (`1..128`, default `4`) |
+| `threads` | `XKSM_THREADS` | Recall worker pool threads (`1..128`, auto-scaled to physical cores) |
+| `embed_threads` | `XKSM_EMBED_THREADS` | Embedding worker pool threads (`1..128`, auto-scaled to hardware threads) |
 | `cache_percent` | `XKSM_CACHE_PERCENT` | Tier-1 RAM record cache share (`5..50`, default `25`) |
-| `cache_mb` | `XKSM_CACHE_MB` | Host RAM memory buffer ceiling in MiB (`0` = unlimited, default `256`) |
+| `cache_mb` | `XKSM_CACHE_MB` | Host RAM memory buffer ceiling in MiB (`0` = unlimited, default `256`, expandable to `4096..16384`) |
 | `l3_buffer_mb` | `XKSM_L3_MB` | Strict L3 cache hot vector buffer cap in MiB (`1..32`, default `8`; cold overflow streams NTA) |
 | `ngram_residency` | `XKSM_NGRAM_MODE` | Context-enhancing F16 n-gram table residency: `disk` (default, mmap F16) or `ram` (heap copy; never Q4) |
-| `auto_rebuild_threshold` | `XKSM_AUTO_REBUILD_THRESHOLD` | Store growth ratio triggering background semantic rebuild |
+| `auto_rebuild_threshold` | `XKSM_AUTO_REBUILD_THRESHOLD` | Unembedded memory delta triggering background semantic rebuild (default `250`) |
 | `github_repo` | `XKSM_GITHUB_REPO` | Private GitHub repository for CNSA 2.0 backup and `xksm sync` |
 | `backup_schedule` | `XKSM_BACKUP_SCHEDULE` | Automated backup cadence (`hourly\|daily\|weekly\|off`) |
+
+Note: the legacy `max_per_session = 2` bottleneck was removed in `v1.0.0` so multi-turn recall is no longer artificially capped per session. Phase 18 intelligent per-token augmentation (`per-token-ngram`) runs alongside dual-pool recall using branchless stopword/timestamp gates, L2-normalized dual-cosine filtering (`XKSM_PTOK_MIN_LOCAL_COS=0.22`, `XKSM_PTOK_MIN_TURN_COS=0.24`), `+-240..360 B` aligned micro-spans tagged with `[full: mem_XXXXXX]` (`XKSM_PTOK_SLICE=1`), cross-block + once-per-session KV dedup (`ptok_session_seen`, reset on `PreCompact`), `B*(q)` adaptive ceilings (`LOW <= 600 B`, `MED <= 1,600 B`, `HIGH <= 3,000 B`), and tiered injection (`XKSM_PTOK_TIER_MODE=gloss|demand`).
 
 ## 4. Claude Code
 
@@ -178,7 +180,7 @@ printf '%s' "$prompt" | xksm context --harness NAME [--session ID] [--turn] [--k
 | `xksm restore` / `xksm merge` / `xksm sync` | restore or idempotently merge plain/encrypted `.art` backups, or run one-command bi-directional private GitHub sync |
 | `xksm export --format jsonl\|md\|tree\|db [--encrypt]` | plain or CNSA 2.0 encrypted export to disk (plus `--decrypt`) with `.sha3-512` digest sidecar |
 | `artichoke port\|verify-parity\|inspect\|bench` | standalone SQLite->Artichoke migration, 4-stage parity proof, inspection, and throughput benchmark |
-| `xksm-tui` | complete 8-tab self-sufficient terminal interface (`1 Sessions` .. `8 Config & Tuning`) |
+| `xksm-tui` | complete 9-tab self-sufficient terminal interface (`1 Sessions` .. `8 Config` + `9 Inspect` 7-view Deep Token Inspection `dti-v`) |
 
 ## 10. Embedding upkeep and threads
 
