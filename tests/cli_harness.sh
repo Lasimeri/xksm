@@ -496,22 +496,45 @@ check "doctor warning summary matches printed [WARN] lines" 1 "$(printf '%s\n' "
 # PreToolUse: both harnesses recall from tool input without blocking the tool.
 for pre_h in claude-code codex; do
     printf 'pretoolmarker782 lattice cache eviction context' | "$X" turn --harness "$pre_h" --session pre-old --role assistant --cwd /tmp/pre > /dev/null
-    pre_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | "$X" hook --harness "$pre_h")
+    pre_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | XKSM_PTOK_SESSION_DEDUP=0 "$X" hook --harness "$pre_h")
     check "$pre_h PreToolUse context" 1 "$(printf '%s' "$pre_out" | grep -c '"hookEventName":"PreToolUse".*additionalContext.*pretoolmarker782')"
-    parallel_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | XKSM_PARALLEL_NGRAM=1 "$X" hook --harness "$pre_h")
+    parallel_out=$(printf '{"session_id":"pre-new","cwd":"/tmp/pre","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"pretoolmarker782 lattice cache eviction"}}' | XKSM_PTOK_SESSION_DEDUP=0 XKSM_PARALLEL_NGRAM=1 "$X" hook --harness "$pre_h")
     check "$pre_h parallel n-gram result equals serial" "$pre_out" "$parallel_out"
 done
 
 
-# Per-token n-gram injection: COMPLETE memories matched by the turn's token n-grams, labelled with
-# the matching n-gram; generated text (Stop) carried to the next prompt; never truncated.
+# Per-token n-gram injection (Phase 18): token-aligned micro-span slicing by default, cross-block
+# dedup against hook-context, once-per-session KV ledger, stopword/timestamp anchor gate,
+# per-anchor cap = 1, Tier-2 gloss/demand staging -> promotion, and opt-out XKSM_PTOK_SLICE=0.
 ptok_fill=$(i=0; while [ $i -lt 60 ]; do printf 'filler%02d ' $i; i=$((i + 1)); done)
 printf 'quartz harbor protocol keeps the ledger frozen across requests %s FULLTAILMARK' "$ptok_fill" |
     "$X" turn --harness claude-code --session ptok-old --role assistant --cwd /tmp/pt > /dev/null
-pt_out=$(printf '{"session_id":"ptok-new","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | "$X" hook)
+# Cross-block dedup: when hook-context already shows the first 600 B containing the match, ptok skips duplicate
+pt_dedup=$(printf '{"session_id":"ptok-cd","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | "$X" hook)
+check "cross-block dedup skips ptok duplicate already in hook-context" 0 "$(printf '%s' "$pt_dedup" | grep -c 'per-token-ngram')"
+# Legacy whole-memory opt-out (XKSM_PTOK_SLICE=0): carries FULLTAILMARK and skips when over budget
+pt_full=$(printf '{"session_id":"ptok-full","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_SLICE=0 "$X" hook)
+check "XKSM_PTOK_SLICE=0 carries complete memory" 1 "$(printf '%s' "$pt_full" | sed 's/.*per-token-ngram//' | grep -c 'FULLTAILMARK')"
+pb_out=$(printf '{"session_id":"ptok-new2","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_SLICE=0 XKSM_PTOK_CHARS=400 "$X" hook)
+check "XKSM_PTOK_SLICE=0 skips memory larger than budget" 0 "$(printf '%s' "$pb_out" | grep -c 'per-token-ngram')"
+# Direct ptok micro-span slicing (XKSM_PTOK_CROSS_DEDUP=0): keeps matched neighborhood, trims distant filler tail, emits [full: mem_N]
+pt_out=$(printf '{"session_id":"ptok-new","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
 check "per-token n-gram block injected" 1 "$(printf '%s' "$pt_out" | grep -c 'per-token-ngram')"
-check "per-token block carries the complete memory" 1 "$(printf '%s' "$pt_out" | sed 's/.*per-token-ngram//' | grep -c 'FULLTAILMARK')"
+check "micro-span slicing trims distant filler tail (FULLTAILMARK absent)" 0 "$(printf '%s' "$pt_out" | sed 's/.*per-token-ngram//' | grep -c 'FULLTAILMARK')"
+check "micro-span appends lossless Artichoke full-memory pointer" 1 "$(printf '%s' "$pt_out" | sed 's/.*per-token-ngram//' | grep -c '\[full: mem_')"
 check "per-token block labels the matching n-gram" 1 "$(printf '%s' "$pt_out" | grep -c 'gram \\"[a-z ]*quartz harbor protocol')"
+# Once-per-session KV ledger: same session turn 2 suppresses re-injection; PreCompact resets ledger
+pt_out2=$(printf '{"session_id":"ptok-new","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
+check "once-per-session ledger suppresses duplicate ptok re-injection" 0 "$(printf '%s' "$pt_out2" | grep -c 'per-token-ngram')"
+printf '{"session_id":"ptok-new","cwd":"/tmp/pt","hook_event_name":"PreCompact"}' | "$X" hook > /dev/null
+pt_out3=$(printf '{"session_id":"ptok-new","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
+check "PreCompact resets ptok session ledger" 1 "$(printf '%s' "$pt_out3" | grep -c 'per-token-ngram')"
+# Stopword & ISO-timestamp anchor gate: pure function words and split timestamps never trigger ptok
+printf 'for this with to not just 2026 12 06t03 54 00 189 STOPTSMARK' |
+    "$X" turn --harness claude-code --session ptok-stop --role assistant --cwd /tmp/pt > /dev/null
+sw_out=$(printf '{"session_id":"ptok-stop-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"for this with to not just 2026-12-06T03:54:00.189"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
+check "stopword and timestamp n-grams drop 100pct in ptok anchor gate" 0 "$(printf '%s' "$sw_out" | sed -n '/per-token-ngram/p' | grep -c 'STOPTSMARK')"
+# Pending generation tokens carried to next prompt
 printf 'amber relay vector handshake completes cleanly FULLGENMARK' |
     "$X" turn --harness claude-code --session ptok-src --role assistant --cwd /tmp/pt > /dev/null
 printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"the amber relay vector handshake is done"}' | "$X" hook > /dev/null
@@ -519,15 +542,13 @@ pg_out=$(printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"Use
 check "generated tokens carried to the next prompt" 1 "$(printf '%s' "$pg_out" | sed 's/.*per-token-ngram//' | grep -c 'FULLGENMARK')"
 pg_out2=$(printf '{"session_id":"ptok-gen","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"zebra question unrelated"}' | "$X" hook)
 check "pending evidence is consumed once" 0 "$(printf '%s' "$pg_out2" | grep -c 'FULLGENMARK')"
-pb_out=$(printf '{"session_id":"ptok-new2","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"why does the quartz harbor protocol keep the ledger frozen"}' | XKSM_PTOK_CHARS=400 "$X" hook)
-check "a memory larger than the budget is skipped, never cut" 0 "$(printf '%s' "$pb_out" | grep -c 'per-token-ngram')"
 
-# Per-token quality gates (INFINI_UNBOUNDED_TODO §1.4): XKSM_PTOK_MIN_K, XKSM_PTOK_MAX_OCC, body dedup
+# Per-token quality gates: XKSM_PTOK_MIN_K, XKSM_PTOK_MAX_OCC, per-anchor cap = 1 & body dedup
 printf 'cobalt_pair1 cobalt_pair2 unique_tail_bigram_only_mark' |
     "$X" turn --harness claude-code --session ptok-bg --role assistant --cwd /tmp/pt > /dev/null
-bg_def=$(printf '{"session_id":"ptok-bg-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"cobalt_pair1 cobalt_pair2"}' | "$X" hook)
+bg_def=$(printf '{"session_id":"ptok-bg-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"cobalt_pair1 cobalt_pair2"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
 check "default XKSM_PTOK_MIN_K=3 skips bigram-only match" 0 "$(printf '%s' "$bg_def" | sed -n '/per-token-ngram/p' | grep -c 'unique_tail_bigram_only_mark')"
-bg_k2=$(printf '{"session_id":"ptok-bg-q2","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"cobalt_pair1 cobalt_pair2"}' | XKSM_PTOK_MIN_K=2 "$X" hook)
+bg_k2=$(printf '{"session_id":"ptok-bg-q2","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"cobalt_pair1 cobalt_pair2"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_MIN_K=2 "$X" hook)
 check "XKSM_PTOK_MIN_K=2 admits bigram match" 1 "$(printf '%s' "$bg_k2" | sed 's/.*per-token-ngram//' | grep -c 'unique_tail_bigram_only_mark')"
 
 # Rarity filter: 10 distinct memories sharing boilerplate trigram exceed default XKSM_PTOK_MAX_OCC=8
@@ -537,17 +558,36 @@ while [ $i -lt 10 ]; do
         "$X" turn --harness claude-code --session "ptok-occ-$i" --role assistant --cwd /tmp/pt > /dev/null
     i=$((i + 1))
 done
-occ_out=$(printf '{"session_id":"ptok-occ-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"boiler_common_one boiler_common_two boiler_common_three"}' | "$X" hook)
+occ_out=$(printf '{"session_id":"ptok-occ-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"boiler_common_one boiler_common_two boiler_common_three"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
 check "XKSM_PTOK_MAX_OCC=8 drops high-frequency boilerplate trigram" 0 "$(printf '%s' "$occ_out" | sed -n '/per-token-ngram/p' | grep -c 'distinct_body_')"
 
-# Body content-hash dedup: identical body in two different sessions shown once in ptok block
-printf 'saffron obsidian prism lattice DEDUPBODYMARK' |
+# Body content-hash & per-anchor cap=1 dedup: two distinct sessions matching same anchor emit 1 hit
+printf 'saffron obsidian prism lattice DEDUPBODYMARK alpha_unique' |
     "$X" turn --harness claude-code --session ptok-dup1 --role assistant --cwd /tmp/pt > /dev/null
-printf 'saffron obsidian prism lattice DEDUPBODYMARK' |
+printf 'saffron obsidian prism lattice DEDUPBODYMARK beta_unique' |
     "$X" turn --harness claude-code --session ptok-dup2 --role assistant --cwd /tmp/pt > /dev/null
-dup_out=$(printf '{"session_id":"ptok-dup-q","cwd":"/tmp/pt","hook_event_name":"UserPromptSubmit","prompt":"inspect saffron obsidian prism lattice"}' | "$X" hook)
+dup_out=$(printf '{"session_id":"ptok-dup-q","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"inspect saffron obsidian prism lattice"}' | XKSM_PTOK_CROSS_DEDUP=0 "$X" hook)
 dup_cnt=$(printf '%s' "$dup_out" | sed 's/.*per-token-ngram//' | grep -o 'DEDUPBODYMARK' | wc -l | tr -d ' ')
-check "ptok_format deduplicates identical cleaned bodies across sessions" 1 "$dup_cnt"
+check "ptok_format enforces per-anchor cap=1 across distinct memories" 1 "$dup_cnt"
+
+# Pillar 4: build real 128-dim semantic model, then verify Tier-2 micro-gloss -> staging ->
+# promoted span -> once-per-session suppression, plus demand-only mode (0 B on first encounter).
+sem_seed=$(for a in a b c d e f g h i j k l m n o p; do for b in a b c d e f; do printf 'semtok%s%s ' "$a" "$b"; done; done)
+printf 'vermilion anchor obsidian gate lattice cache eviction unique_tier_detail' | "$X" turn --harness claude-code --session ptok-sem1 --role assistant --cwd /tmp/pt > /dev/null
+for j in 2 3 4 5; do
+    printf 'auxiliary vocab seed %s %s' "$sem_seed" "$sem_seed" | "$X" turn --harness claude-code --session "ptok-sem$j" --role assistant --cwd /tmp/pt > /dev/null
+done
+"$X" semantic > /dev/null
+tier_g1=$(printf '{"session_id":"ptok-tier-s1","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"vermilion anchor obsidian gate lattice cache eviction"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_MIN_HIGH_COS=0.99 "$X" hook)
+check "Tier 2 emits compact micro-gloss on first medium-confidence match" 1 "$(printf '%s' "$tier_g1" | grep -c 'gloss cos=')"
+tier_p2=$(printf '{"session_id":"ptok-tier-s1","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"vermilion anchor obsidian gate lattice cache eviction"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_MIN_HIGH_COS=0.99 "$X" hook)
+check "Tier 2 promotes recurring staged match to Tier 1 promoted span" 1 "$(printf '%s' "$tier_p2" | grep -c 'promoted cos=')"
+tier_s3=$(printf '{"session_id":"ptok-tier-s1","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"vermilion anchor obsidian gate lattice cache eviction"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_MIN_HIGH_COS=0.99 "$X" hook)
+check "promoted span enters ptok_seen ledger and suppresses turn 3" 0 "$(printf '%s' "$tier_s3" | grep -c 'per-token-ngram')"
+tier_d1=$(printf '{"session_id":"ptok-tier-d1","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"vermilion anchor obsidian gate lattice cache eviction"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_MIN_HIGH_COS=0.99 XKSM_PTOK_TIER_MODE=demand "$X" hook)
+check "XKSM_PTOK_TIER_MODE=demand stages silently (0 bytes) on first encounter" 0 "$(printf '%s' "$tier_d1" | grep -c 'per-token-ngram')"
+tier_d2=$(printf '{"session_id":"ptok-tier-d1","cwd":"/tmp/pt","hook_event_name":"PreTurn","prompt":"vermilion anchor obsidian gate lattice cache eviction"}' | XKSM_PTOK_CROSS_DEDUP=0 XKSM_PTOK_MIN_HIGH_COS=0.99 XKSM_PTOK_TIER_MODE=demand "$X" hook)
+check "XKSM_PTOK_TIER_MODE=demand promotes staged match on recurrence" 1 "$(printf '%s' "$tier_d2" | grep -c 'promoted cos=')"
 
 # xksm stream CLI (PTECA T.4): emits one JSON line per committed token with infini-gram match
 st_out=$(printf 'why quartz harbor protocol' | "$X" stream --harness claude-code --session ptok-stream)

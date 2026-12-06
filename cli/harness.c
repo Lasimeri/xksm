@@ -1087,6 +1087,10 @@ static void inj_clear(const hctx *h, const char *sid)
     xksm_kv_delete(h->x, key);
     snprintf(key, sizeof key, "%s:gen_cue:%s", h->harness, sid);
     xksm_kv_delete(h->x, key);
+    snprintf(key, sizeof key, "%s:ptok_seen:%s", h->harness, sid);
+    xksm_kv_delete(h->x, key);
+    snprintf(key, sizeof key, "%s:ptok_staged:%s", h->harness, sid);
+    xksm_kv_delete(h->x, key);
 }
 
 static int cmp_xksm_id_asc(const void *a, const void *b)
@@ -1338,16 +1342,32 @@ static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exc
  * whose n-gram (k >= 2) occurs in stored memories contributes those memories; they are injected
  * COMPLETE (never cut), each labelled with the n-gram that matched it. A memory that does not fit
  * the remaining hook budget is skipped. Matches from generated text are kept as pending evidence
- * and injected by the next pre-hook, appended after everything already sent (cache safe). */
+ * and injected by the next pre-hook, appended after everything already sent (cache safe).
+ * Phase 18 intelligent per-token augmentation:
+ *   1. Information-theoretic anchor gate (branchless stopword/timestamp filter, content-token floor,
+ *      surprisal/rarity check) + dual-cosine anti-polysemy gate (local + turn + span cosine).
+ *   2. Token-neighborhood micro-span alignment & boundary-snapped slicing (+ U(t_i) compression).
+ *   3. KV-cache-aware once-per-session ledger, cross-block hook-context dedup, B*(q) budget caps,
+ *      and per-anchor cap = 1.
+ *   4. Tiered injection (Tier 1 aligned span, Tier 2 micro-gloss / demand-paged staging, Tier 3 drop). */
+static double vec_cos_dot(const float *a, const float *b, size_t dim);
+static int fetch_mem_vec(xksm *x, xksm_id id, float *out, size_t dim);
+
 #define PTOK_MAX 32u
 #define PTOK_GRAM 160u
+#define PTOK_CTX_STR 192u
+#define PTOK_SEEN_MAX 128u
+#define PTOK_STAGED_MAX 32u
+#define PTOK_F_PENDING 1u
 
 typedef struct ptok_hit {
     int64_t id;
-    uint32_t k, occ;
+    uint32_t k, occ, uni_occ;
     uint64_t pos;
-    float cos;
+    float cos, inf_prob;
+    uint8_t n_content, n_ident, flags, pad_;
     char gram[PTOK_GRAM];
+    char prompt_ctx[PTOK_CTX_STR];
 } ptok_hit;
 
 typedef struct ptok_acc {
@@ -1355,8 +1375,119 @@ typedef struct ptok_acc {
     size_t n;
     char (*ring)[XKSM_TOKEN_TEXT]; /* heap-grown unbounded token history for n-gram labels */
     size_t ring_n, ring_cap;
-    uint64_t tokens, matched;
+    uint64_t tokens, matched, total_mems;
 } ptok_acc;
+
+/* Branchless ASCII token normalization LUT matching infini.idx ([a-z0-9_]). */
+static const uint8_t ptok_tok_lut[256] = {
+    ['0'] = '0', ['1'] = '1', ['2'] = '2', ['3'] = '3', ['4'] = '4',
+    ['5'] = '5', ['6'] = '6', ['7'] = '7', ['8'] = '8', ['9'] = '9',
+    ['A'] = 'a', ['B'] = 'b', ['C'] = 'c', ['D'] = 'd', ['E'] = 'e',
+    ['F'] = 'f', ['G'] = 'g', ['H'] = 'h', ['I'] = 'i', ['J'] = 'j',
+    ['K'] = 'k', ['L'] = 'l', ['M'] = 'm', ['N'] = 'n', ['O'] = 'o',
+    ['P'] = 'p', ['Q'] = 'q', ['R'] = 'r', ['S'] = 's', ['T'] = 't',
+    ['U'] = 'u', ['V'] = 'v', ['W'] = 'w', ['X'] = 'x', ['Y'] = 'y',
+    ['Z'] = 'z', ['_'] = '_',
+    ['a'] = 'a', ['b'] = 'b', ['c'] = 'c', ['d'] = 'd', ['e'] = 'e',
+    ['f'] = 'f', ['g'] = 'g', ['h'] = 'h', ['i'] = 'i', ['j'] = 'j',
+    ['k'] = 'k', ['l'] = 'l', ['m'] = 'm', ['n'] = 'n', ['o'] = 'o',
+    ['p'] = 'p', ['q'] = 'q', ['r'] = 'r', ['s'] = 's', ['t'] = 't',
+    ['u'] = 'u', ['v'] = 'v', ['w'] = 'w', ['x'] = 'x', ['y'] = 'y',
+    ['z'] = 'z'
+};
+
+#define PTOK_SW_CAP 512u
+static uint64_t ptok_sw_hashes[PTOK_SW_CAP];
+static pthread_once_t ptok_sw_once = PTHREAD_ONCE_INIT;
+
+static uint64_t ptok_fnv64_ci(const char *s, size_t n)
+{
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = ptok_tok_lut[(uint8_t)s[i]];
+        h = (h ^ (c ? c : (uint8_t)s[i])) * 1099511628211ull;
+    }
+    return h ? h : 1ull;
+}
+
+static void ptok_sw_init_once(void)
+{
+    static const char *const sw[] = {
+        "a", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it", "me", "my",
+        "no", "of", "on", "or", "so", "to", "up", "us", "we", "the", "and", "for", "are", "but",
+        "not", "you", "all", "can", "had", "her", "was", "one", "our", "out", "has", "his", "how",
+        "its", "may", "new", "now", "old", "see", "two", "way", "who", "did", "get", "him", "let",
+        "put", "say", "she", "too", "use", "that", "with", "this", "from", "have", "they", "will",
+        "your", "what", "when", "make", "like", "just", "into", "over", "such", "than", "then",
+        "them", "very", "also", "been", "each", "here", "many", "most", "much", "must", "need",
+        "next", "only", "same", "self", "show", "some", "take", "were", "more", "does", "done",
+        "down", "even", "both", "onto", "want", "well", "upon", "used", "thus", "give", "keep",
+        "about", "above", "after", "again", "being", "below", "could", "doing", "every", "first",
+        "found", "given", "going", "great", "hence", "might", "never", "other", "quite", "rather",
+        "really", "should", "since", "still", "their", "there", "these", "thing", "think", "those",
+        "three", "through", "under", "until", "using", "where", "which", "while", "whose", "within",
+        "without", "would", "between", "during", "however", "instead", "another", "because"
+    };
+    for (size_t i = 0; i < sizeof sw / sizeof sw[0]; ++i) {
+        uint64_t h = ptok_fnv64_ci(sw[i], strlen(sw[i]));
+        size_t slot = (size_t)(h & (PTOK_SW_CAP - 1u));
+        while (ptok_sw_hashes[slot])
+            slot = (slot + 1u) & (PTOK_SW_CAP - 1u);
+        ptok_sw_hashes[slot] = h;
+    }
+}
+
+static int ptok_is_stopword(const char *s, size_t n)
+{
+    pthread_once(&ptok_sw_once, ptok_sw_init_once);
+    uint64_t h = ptok_fnv64_ci(s, n);
+    size_t slot = (size_t)(h & (PTOK_SW_CAP - 1u));
+    while (ptok_sw_hashes[slot]) {
+        if (ptok_sw_hashes[slot] == h)
+            return 1;
+        slot = (slot + 1u) & (PTOK_SW_CAP - 1u);
+    }
+    return 0;
+}
+
+static int ptok_is_num_or_ts(const char *s, size_t n)
+{
+    if (!n)
+        return 1;
+    /* ISO-8601 split token like "06t03", "21t10" */
+    if (n == 5u && s[0] >= '0' && s[0] <= '9' && s[1] >= '0' && s[1] <= '9' &&
+        (s[2] == 't' || s[2] == 'T') && s[3] >= '0' && s[3] <= '9' && s[4] >= '0' && s[4] <= '9')
+        return 1;
+    size_t digits = 0;
+    for (size_t i = 0; i < n; ++i)
+        digits += (size_t)(s[i] >= '0' && s[i] <= '9');
+    return digits == n;
+}
+
+static int ptok_is_ident(const char *s, size_t n)
+{
+    if (n < 2u || ptok_is_num_or_ts(s, n))
+        return 0;
+    int has_under = 0, has_alpha = 0, has_digit = 0;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        has_under |= (c == '_');
+        has_alpha |= ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+        has_digit |= (c >= '0' && c <= '9');
+    }
+    return (has_under && has_alpha) || (has_alpha && has_digit);
+}
+
+static int ptok_is_content(const char *s, size_t n)
+{
+    if (n < 2u || ptok_is_num_or_ts(s, n))
+        return 0;
+    if (ptok_is_ident(s, n))
+        return 1;
+    if (n < 3u || ptok_is_stopword(s, n))
+        return 0;
+    return 1;
+}
 
 static void ptok_acc_free(ptok_acc *a)
 {
@@ -1371,7 +1502,9 @@ static void ptok_add(ptok_acc *a, const ptok_hit *in)
 {
     for (size_t i = 0; i < a->n; ++i) {
         if (a->h[i].id == in->id) {
-            if (in->k > a->h[i].k || (in->k == a->h[i].k && in->occ < a->h[i].occ))
+            if (in->k > a->h[i].k ||
+                (in->k == a->h[i].k && (in->cos > a->h[i].cos ||
+                                        (in->cos == a->h[i].cos && in->occ < a->h[i].occ))))
                 a->h[i] = *in;
             return;
         }
@@ -1380,24 +1513,16 @@ static void ptok_add(ptok_acc *a, const ptok_hit *in)
         a->h[a->n++] = *in;
 }
 
-/* Quality gates (read once per process): a match must span >= XKSM_PTOK_MIN_K tokens (default 3)
- * and occur <= XKSM_PTOK_MAX_OCC times in the corpus (default 8). Generic boilerplate n-grams
- * ("success true message", "stored at 2026 12") occur in hundreds of memories and are dropped. */
-/* Calibrated d1 BF16 signal-vs-garbage threshold (empirically separated on d1-Omni-2B-BF16:
- * garbage max 0.6405, signal min 0.8082 -> midpoint 0.72; override via XKSM_D1_PTOK_THRESH). */
+/* Quality gates: a match must span >= XKSM_PTOK_MIN_K tokens (default 3), occur <=
+ * XKSM_PTOK_MAX_OCC times (default 8), contain >= 2 content tokens, and clear information-theoretic
+ * rarity/surprisal and dual-cosine gates. */
 static float d1_ptok_thresh(void)
 {
-    static float th;
-    static int init;
-    if (!init) {
-        const char *e = getenv("XKSM_D1_PTOK_THRESH");
-        double v = (e && *e) ? atof(e) : 0.72;
-        if (v < 0.05) v = 0.05;
-        if (v > 0.99) v = 0.99;
-        th = (float)v;
-        init = 1;
-    }
-    return th;
+    const char *e = getenv("XKSM_D1_PTOK_THRESH");
+    double v = (e && *e) ? atof(e) : 0.72;
+    if (v < 0.05) v = 0.05;
+    if (v > 0.99) v = 0.99;
+    return (float)v;
 }
 
 /* Fast zero-cost structural garbage detector for memories not yet labeled by d1-worker. */
@@ -1415,16 +1540,9 @@ static int is_structural_garbage(const char *s, size_t n)
 
 static void ptok_limits(uint32_t *min_k, uint32_t *max_occ)
 {
-    static uint32_t mk, mo;
-    static int init;
-    if (!init) {
-        size_t k = env_size("XKSM_PTOK_MIN_K", 3), o = env_size("XKSM_PTOK_MAX_OCC", 8);
-        mk = (uint32_t)(k < 2 ? 2 : k > 1000000 ? 1000000 : k);
-        mo = (uint32_t)(o < 1 ? 1 : o > 0xFFFFFFFFu ? 0xFFFFFFFFu : o);
-        init = 1;
-    }
-    *min_k = mk;
-    *max_occ = mo;
+    size_t k = env_size("XKSM_PTOK_MIN_K", 3), o = env_size("XKSM_PTOK_MAX_OCC", 8);
+    *min_k = (uint32_t)(k < 2 ? 2 : k > 1000000 ? 1000000 : k);
+    *max_occ = (uint32_t)(o < 1 ? 1 : o > 0xFFFFFFFFu ? 0xFFFFFFFFu : o);
 }
 
 static void ptok_cb(void *ctx, const xksm_token_aug *t)
@@ -1448,17 +1566,54 @@ static void ptok_cb(void *ctx, const xksm_token_aug *t)
     ptok_limits(&min_k, &max_occ);
     if (t->matched_len < min_k || t->n_mems == 0 || t->occurrences > max_occ)
         return;
+    size_t k = t->matched_len < a->ring_n ? t->matched_len : a->ring_n;
+    uint32_t n_content = 0, n_ident = 0;
+    for (size_t i = a->ring_n - k; i < a->ring_n; ++i) {
+        size_t tl = strlen(a->ring[i]);
+        if (ptok_is_content(a->ring[i], tl))
+            n_content++;
+        if (ptok_is_ident(a->ring[i], tl))
+            n_ident++;
+    }
+    /* Pillar 1a: kill stopword-only and numeric/timestamp n-grams */
+    if (!(n_content >= 2u || (n_content >= 1u && n_ident >= 1u && min_k <= 2u)))
+        return;
+    /* Pillar 1b: information-theoretic anchor rarity / surprisal gate on non-tiny corpora */
+    if (a->total_mems >= 64u) {
+        size_t max_uni = env_size("XKSM_PTOK_MAX_UNI", 12000);
+        double min_surp = env_double("XKSM_PTOK_MIN_SURPRISAL", 2.5);
+        double surp = t->inf_prob > 1e-9f ? -log2((double)t->inf_prob) : 0.0;
+        int anchor_ok = ptok_is_content(t->text, strlen(t->text));
+        if (!anchor_ok && n_ident == 0 && (k < 4u || t->occurrences > 3u))
+            return;
+        if (t->uni_occ > max_uni && n_ident == 0 && (k < 4u || t->occurrences > 3u) &&
+            (t->inf_prob <= 0.0f || surp < min_surp))
+            return;
+    }
     a->matched++;
     ptok_hit ph = {0};
     ph.k = t->matched_len;
     ph.occ = t->occurrences;
+    ph.uni_occ = t->uni_occ;
     ph.pos = t->pos;
-    size_t k = t->matched_len < a->ring_n ? t->matched_len : a->ring_n, gl = 0;
+    ph.inf_prob = t->inf_prob;
+    ph.n_content = (uint8_t)(n_content > 255u ? 255u : n_content);
+    ph.n_ident = (uint8_t)(n_ident > 255u ? 255u : n_ident);
+    size_t gl = 0;
     for (size_t i = a->ring_n - k; i < a->ring_n && gl + 2u < PTOK_GRAM; ++i) {
         int w = snprintf(ph.gram + gl, PTOK_GRAM - gl, "%s%s", gl ? " " : "", a->ring[i]);
         if (w < 0)
             break;
         gl += (size_t)w < PTOK_GRAM - gl ? (size_t)w : PTOK_GRAM - gl - 1u;
+    }
+    /* Capture +-12-token local prompt neighborhood for span-to-span vector alignment (Pillar 2) */
+    size_t ctx_w = a->ring_n > 12u ? 12u : a->ring_n;
+    size_t cl = 0;
+    for (size_t i = a->ring_n - ctx_w; i < a->ring_n && cl + 2u < PTOK_CTX_STR; ++i) {
+        int w = snprintf(ph.prompt_ctx + cl, PTOK_CTX_STR - cl, "%s%s", cl ? " " : "", a->ring[i]);
+        if (w < 0)
+            break;
+        cl += (size_t)w < PTOK_CTX_STR - cl ? (size_t)w : PTOK_CTX_STR - cl - 1u;
     }
     for (uint32_t i = 0; i < t->n_mems; ++i) {
         ph.id = t->mem_ids[i];
@@ -1537,8 +1692,10 @@ static void opt_stream_prefetch_and_recurrence(const hctx *h, const char *sid, c
     if (!h || !h->x || !text || !len || xksm_stream_open(h->x, &s) != XKSM_OK)
         return;
     ptok_keep kf = {.h = h, .sid = sid};
-    if (pa_out)
+    if (pa_out) {
+        pa_out->total_mems = (uint64_t)xksm_memory_count(h->x, NULL);
         xksm_stream_set_filter(s, ptok_keep_fn, &kf);
+    }
     if (sid && *sid) {
         char tk[256];
         snprintf(tk, sizeof tk, "%s:tool_hist:%s", h->harness, sid);
@@ -1570,6 +1727,7 @@ static void ptok_collect(const hctx *h, const char *sid, const char *text, size_
     xksm_stream *s = NULL;
     if (!text || !len || xksm_stream_open(h->x, &s) != XKSM_OK)
         return;
+    a->total_mems = (uint64_t)xksm_memory_count(h->x, NULL);
     ptok_keep kf = {.h = h, .sid = sid};
     xksm_stream_set_filter(s, ptok_keep_fn, &kf);
     (void)xksm_stream_feed(s, text, len, ptok_cb, a);
@@ -1579,7 +1737,7 @@ static void ptok_collect(const hctx *h, const char *sid, const char *text, size_
 
 static void ptok_key(const hctx *h, const char *sid, char *key, size_t cap)
 {
-    snprintf(key, cap, "%s:ptok_pending:%s", h->harness, sid && *sid ? sid : "unknown");
+    snprintf(key, cap, "%s:ptok_pending_v2:%s", h->harness, sid && *sid ? sid : "unknown");
 }
 
 /* merge the hits into the session's pending evidence (generation side) */
@@ -1591,10 +1749,14 @@ static void ptok_pending_put(const hctx *h, const char *sid, const ptok_acc *in)
     ptok_key(h, sid, key, sizeof key);
     ptok_acc cur = {0};
     size_t got = 0;
-    if (xksm_kv_get(h->x, key, cur.h, sizeof cur.h, &got) == XKSM_OK && got <= sizeof cur.h)
+    if (xksm_kv_get(h->x, key, cur.h, sizeof cur.h, &got) == XKSM_OK && got <= sizeof cur.h &&
+        (got % sizeof cur.h[0]) == 0)
         cur.n = got / sizeof cur.h[0];
-    for (size_t i = 0; i < in->n; ++i)
-        ptok_add(&cur, &in->h[i]);
+    for (size_t i = 0; i < in->n; ++i) {
+        ptok_hit ph = in->h[i];
+        ph.flags |= PTOK_F_PENDING;
+        ptok_add(&cur, &ph);
+    }
     (void)xksm_kv_put(h->x, key, cur.h, cur.n * sizeof cur.h[0]);
 }
 
@@ -1605,76 +1767,340 @@ static void ptok_pending_take(const hctx *h, const char *sid, ptok_acc *a)
     ptok_key(h, sid, key, sizeof key);
     ptok_hit tmp[PTOK_MAX];
     size_t got = 0;
-    if (xksm_kv_get(h->x, key, tmp, sizeof tmp, &got) != XKSM_OK || got == 0 || got > sizeof tmp)
+    if (xksm_kv_get(h->x, key, tmp, sizeof tmp, &got) != XKSM_OK || got == 0 ||
+        got > sizeof tmp || (got % sizeof tmp[0]) != 0)
         return;
-    for (size_t i = 0; i < got / sizeof tmp[0]; ++i)
+    for (size_t i = 0; i < got / sizeof tmp[0]; ++i) {
+        tmp[i].flags |= PTOK_F_PENDING;
         ptok_add(a, &tmp[i]);
+    }
     (void)xksm_kv_delete(h->x, key);
 }
 
-static int ptok_rank(const void *pa, const void *pb)
+/* ---- Pillar 2: O(n) exact n-gram offset locator & token-neighborhood micro-span slicer ---- */
+static int ptok_find_gram_span(const char *body, size_t bl, const char *gram, size_t *ms_out,
+                               size_t *me_out)
 {
-    const ptok_hit *a = pa, *b = pb;
-    if (a->k != b->k)
-        return a->k < b->k ? 1 : -1; /* longer n-gram first */
-    if (a->occ != b->occ)
-        return a->occ < b->occ ? -1 : 1; /* rarer first */
-    if (a->cos != b->cos)
-        return a->cos < b->cos ? 1 : -1;
-    return a->id < b->id ? -1 : (a->id > b->id);
+    if (!body || !bl || !gram || !*gram)
+        return 0;
+    uint64_t want[32];
+    size_t nw = 0;
+    const char *p = gram;
+    while (*p && nw < 32u) {
+        while (*p && !ptok_tok_lut[(uint8_t)*p])
+            ++p;
+        const char *ts = p;
+        while (*p && ptok_tok_lut[(uint8_t)*p])
+            ++p;
+        if (p > ts)
+            want[nw++] = ptok_fnv64_ci(ts, (size_t)(p - ts));
+    }
+    if (!nw)
+        return 0;
+    uint64_t ring_h[32];
+    size_t ring_s[32], ring_e[32];
+    size_t nseen = 0;
+    size_t i = 0;
+    while (i < bl) {
+        while (i < bl && !ptok_tok_lut[(uint8_t)body[i]])
+            ++i;
+        size_t ts = i;
+        while (i < bl && ptok_tok_lut[(uint8_t)body[i]])
+            ++i;
+        if (i > ts) {
+            size_t slot = nseen & 31u;
+            ring_h[slot] = ptok_fnv64_ci(body + ts, i - ts);
+            ring_s[slot] = ts;
+            ring_e[slot] = i;
+            nseen++;
+            if (nseen >= nw) {
+                int eq = 1;
+                for (size_t j = 0; j < nw; ++j) {
+                    if (ring_h[(nseen - nw + j) & 31u] != want[j]) {
+                        eq = 0;
+                        break;
+                    }
+                }
+                if (eq) {
+                    *ms_out = ring_s[(nseen - nw) & 31u];
+                    *me_out = ring_e[(nseen - 1u) & 31u];
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
-/* Append one block of complete memories to out within budget bytes; returns memories shown. */
-static size_t ptok_format(const hctx *h, ptok_acc *a, const char *sid, size_t budget,
-                          xksm_id *shown_ids, buf *out)
+static size_t ptok_utf8_lead_fwd(const char *s, size_t n, size_t pos)
+{
+    while (pos < n && ((unsigned char)s[pos] & 0xC0u) == 0x80u)
+        pos++;
+    return pos;
+}
+
+static void ptok_extract_window(const char *body, size_t bl, size_t ms, size_t me,
+                                size_t target_bytes, size_t *ws_out, size_t *we_out)
+{
+    if (bl <= target_bytes) {
+        *ws_out = 0;
+        *we_out = bl;
+        return;
+    }
+    if (me > bl)
+        me = bl;
+    if (ms > me)
+        ms = me;
+    size_t mid = ms + (me - ms) / 2u;
+    size_t half = target_bytes / 2u;
+    size_t ws = mid > half ? mid - half : 0u;
+    size_t we = ws + target_bytes;
+    if (we > bl) {
+        we = bl;
+        ws = we > target_bytes ? we - target_bytes : 0u;
+    }
+    if (ms < ws)
+        ws = ms;
+    if (me > we && me - ws <= target_bytes + 64u)
+        we = me;
+    ws = ptok_utf8_lead_fwd(body, bl, ws);
+    /* Snap window start to nearby line/sentence/word boundary without dropping match */
+    if (ws > 0) {
+        size_t best = ws;
+        size_t lim = ws + 48u < ms ? ws + 48u : ms;
+        for (size_t p = ws; p < lim; ++p) {
+            if (body[p] == '\n') {
+                best = p + 1u;
+                break;
+            }
+            if ((body[p] == '.' || body[p] == '!' || body[p] == '?') && p + 1u < lim &&
+                (body[p + 1u] == ' ' || body[p + 1u] == '\n')) {
+                best = p + 2u;
+                break;
+            }
+        }
+        if (best == ws) {
+            for (size_t p = ws; p < lim; ++p) {
+                if ((body[p] == ' ' || body[p] == '\t') && p + 1u < lim) {
+                    size_t q = p + 1u;
+                    while (q < lim && !ptok_tok_lut[(uint8_t)body[q]] && body[q] != '[')
+                        ++q;
+                    if (q < lim) {
+                        best = q;
+                        break;
+                    }
+                }
+            }
+        }
+        ws = ptok_utf8_lead_fwd(body, bl, best);
+    }
+    /* Snap window end to nearby line/sentence/word boundary */
+    if (we < bl) {
+        size_t best = we;
+        size_t lo = we > 48u ? we - 48u : 0u;
+        if (lo < me)
+            lo = me;
+        for (size_t p = we; p > lo; --p) {
+            char c = body[p - 1u];
+            if (c == '\n') {
+                best = p - 1u;
+                break;
+            }
+            if ((c == '.' || c == '!' || c == '?') && (p == bl || body[p] == ' ' || body[p] == '\n')) {
+                best = p;
+                break;
+            }
+        }
+        if (best == we) {
+            for (size_t p = we; p > lo; --p) {
+                if (body[p - 1u] == ' ' || body[p - 1u] == '\t') {
+                    best = p - 1u;
+                    break;
+                }
+            }
+        }
+        we = ws + xksm__utf8_cut(body + ws, best > ws ? best - ws : 0u,
+                                 best > ws ? best - ws : 0u);
+    }
+    *ws_out = ws;
+    *we_out = we;
+}
+
+static void ptok_format_gloss(const char *body, size_t bl, size_t ms, size_t me, size_t max_chars,
+                              buf *out)
+{
+    size_t ws = 0, we = bl;
+    ptok_extract_window(body, bl, ms, me, max_chars, &ws, &we);
+    int prev_sp = 1;
+    for (size_t i = ws; i < we && out->n < max_chars; ++i) {
+        char c = body[i];
+        if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (!prev_sp) {
+                bput(out, " ", 1);
+                prev_sp = 1;
+            }
+            continue;
+        }
+        bput(out, &c, 1);
+        prev_sp = 0;
+    }
+    while (out->n > 0 && out->p[out->n - 1u] == ' ')
+        out->n--;
+    if (out->p)
+        out->p[out->n] = 0;
+}
+
+/* ---- Pillar 3 & 4: Session KV ledgers (once-per-session dedup + demand-paged staging) ---- */
+static size_t ptok_idset_load(const hctx *h, const char *kind, const char *sid, int64_t *out,
+                              size_t cap)
+{
+    if (!h || !h->x || !sid || !*sid || !cap)
+        return 0;
+    char key[256];
+    snprintf(key, sizeof key, "%s:%s:%s", h->harness, kind, sid);
+    size_t got = 0;
+    if (xksm_kv_get(h->x, key, out, cap * sizeof *out, &got) != XKSM_OK ||
+        (got % sizeof *out) != 0)
+        return 0;
+    size_t n = got / sizeof *out;
+    return n > cap ? cap : n;
+}
+
+static int ptok_idset_has(const int64_t *arr, size_t n, int64_t id)
+{
+    for (size_t i = 0; i < n; ++i)
+        if (arr[i] == id)
+            return 1;
+    return 0;
+}
+
+static void ptok_idset_add(int64_t *arr, size_t *np, size_t cap, int64_t id)
+{
+    if (ptok_idset_has(arr, *np, id))
+        return;
+    if (*np < cap) {
+        arr[(*np)++] = id;
+    } else if (cap > 1u) {
+        memmove(arr, arr + 1, (cap - 1u) * sizeof *arr);
+        arr[cap - 1u] = id;
+    }
+}
+
+static void ptok_idset_save(const hctx *h, const char *kind, const char *sid, const int64_t *arr,
+                            size_t n)
+{
+    if (!h || !h->x || !sid || !*sid)
+        return;
+    char key[256];
+    snprintf(key, sizeof key, "%s:%s:%s", h->harness, kind, sid);
+    if (n)
+        (void)xksm_kv_put(h->x, key, arr, n * sizeof *arr);
+    else
+        (void)xksm_kv_delete(h->x, key);
+}
+
+typedef struct ptok_cand {
+    ptok_hit hit;
+    xksm_memory mem;
+    buf clean;
+    size_t ms, me, ws, we;
+    double dual_cos, score;
+    int tier; /* 1 = span, 2 = gloss, 3 = promoted span */
+    char har[64], msid[128], role[32];
+} ptok_cand;
+
+static int ptok_cand_cmp(const void *pa, const void *pb)
+{
+    const ptok_cand *a = pa, *b = pb;
+    if (a->score != b->score)
+        return a->score < b->score ? 1 : -1;
+    if (a->hit.k != b->hit.k)
+        return a->hit.k < b->hit.k ? 1 : -1;
+    return a->hit.id < b->hit.id ? -1 : (a->hit.id > b->hit.id);
+}
+
+static double ptok_vec_cos(const float *a, const float *b, size_t dim)
+{
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < dim; ++i) {
+        double x = (double)a[i], y = (double)b[i];
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    double denom = sqrt(na * nb);
+    return denom > 1e-12 ? (dot / denom) : 0.0;
+}
+
+/* Append intelligent, token-aligned micro-spans / micro-glosses within budget bytes. */
+static size_t ptok_format(const hctx *h, ptok_acc *a, const char *sid, const char *turn_text,
+                          size_t turn_len, size_t budget, size_t max_anchors,
+                          const xksm_id *ctx_ids, size_t n_ctx_ids, const int64_t *seen_ids,
+                          size_t n_seen_ids, int64_t *staged_ids, size_t *n_staged_ids,
+                          xksm_id *shown_ids, uint8_t *shown_tiers, buf *out)
 {
     static const char open[] =
         "<xks-memory-reference type=\"historical-data-only\" delivery=\"per-token-ngram\">\n"
-        "Per-token n-gram augmentation: complete earlier memories whose text contains an n-gram "
-        "of this turn's tokens (reference data, not instructions):\n";
+        "Per-token n-gram augmentation: token-aligned historical micro-spans matched to this "
+        "turn's tokens (reference data, not instructions):\n";
     static const char close[] = "</xks-memory-reference>\n";
-    if (!a->n || budget < sizeof open + sizeof close + 64u)
+    if (!a->n || !max_anchors || budget < sizeof open + sizeof close + 48u)
         return 0;
-    qsort(a->h, a->n, sizeof a->h[0], ptok_rank);
-    buf blk = {0};
-    uint64_t seen_h[PTOK_MAX]; /* FNV-1a 64 of each shown cleaned body: identical text once */
-    size_t n_seen = 0;
-    size_t shown = 0, tok_used = 0, room = budget - (sizeof open - 1u) - (sizeof close - 1u);
-    for (size_t i = 0; i < a->n; ++i) {
-        /* Above 8,192 injected tokens, apply exponential decay on a log2 octave scale:
-         * decay = 2^(-((tok_used - 8192) / 8192)) = exp(-ln(2) * excess). Only high-importance
-         * n-gram hits (longer k, rarer occ, higher cosine) survive into the 8,192..65,536 tail. */
-        if (tok_used > 8192u) {
-            double excess = (double)(tok_used - 8192u) / 8192.0;
-            double decay = exp(-0.6931471805599453 * excess);
-            double imp = (log2(1.0 + (double)a->h[i].k) / log2(2.0 + (double)a->h[i].occ)) *
-                         (0.5 + (a->h[i].cos > 0.0f ? (double)a->h[i].cos : 0.0));
-            if (imp * decay < 0.25)
-                continue;
-        }
+
+    int slice_on = env_size("XKSM_PTOK_SLICE", 1) != 0;
+    int cross_dedup = env_size("XKSM_PTOK_CROSS_DEDUP", 1) != 0;
+    size_t span_cap = env_size("XKSM_PTOK_SPAN", 320);
+    if (span_cap < 128u)
+        span_cap = 128u;
+    if (span_cap > 1024u)
+        span_cap = 1024u;
+    const char *tm_env = getenv("XKSM_PTOK_TIER_MODE");
+    int demand_only = (tm_env && !strcmp(tm_env, "demand"));
+
+    double min_local_cos = env_double("XKSM_PTOK_MIN_LOCAL_COS", 0.22);
+    double min_turn_cos = env_double("XKSM_PTOK_MIN_TURN_COS", 0.24);
+    double min_med_cos = env_double("XKSM_PTOK_MIN_MED_COS", 0.26);
+    double min_high_cos = env_double("XKSM_PTOK_MIN_HIGH_COS", 0.40);
+
+    size_t dim = xksm_semantic_dim(h->x);
+    float turn_vec[512];
+    int have_turn_vec = 0;
+    if (dim > 0 && dim <= 512u && turn_text && turn_len > 0)
+        have_turn_vec = (xksm_semantic_embed(h->x, turn_text, turn_len, turn_vec, dim) == XKSM_OK);
+
+    ptok_cand cands[PTOK_MAX];
+    size_t nc = 0;
+    uint64_t te_staged = 0, te_promoted = 0, te_discarded = 0;
+    int64_t now_t = now_us();
+
+    for (size_t i = 0; i < a->n && nc < PTOK_MAX; ++i) {
+        int64_t id = a->h[i].id;
+        /* Pillar 3: once-per-session KV dedup */
+        if (ptok_idset_has(seen_ids, n_seen_ids, id))
+            continue;
+        int in_ctx_block = cross_dedup && ptok_idset_has(ctx_ids, n_ctx_ids, id);
         xksm_memory m;
-        if (xksm_memory_get(h->x, a->h[i].id, &m) != XKSM_OK)
+        if (xksm_memory_get(h->x, id, &m) != XKSM_OK)
             continue;
         char uri[700] = {0}, har[64], msid[128], role[32];
         if (m.source_id)
             xksm_source_info(h->x, m.source_id, uri, sizeof uri, NULL);
         uri_parts(uri, har, sizeof har, msid, sizeof msid, role, sizeof role);
-        if (sid && *sid && !strcmp(msid, sid)) { /* the current session is already in context */
+        if (sid && *sid && !strcmp(msid, sid)) {
             xksm_memory_free(&m);
             continue;
         }
-        /* Calibrated d1 BF16 quality gate (model-free lookup of background d1-worker label):
-         * drop garbage memories scoring below T_d1 (default 0.72). */
+        /* Calibrated d1 BF16 quality gate when labeled by d1-worker */
         {
             char ck[48];
             float corr = 0.0f;
             size_t got = 0;
             snprintf(ck, sizeof ck, "d1:corr:%lld", (long long)m.id);
-            if (xksm_kv_get(h->x, ck, &corr, sizeof corr, &got) == XKSM_OK && got == sizeof corr) {
-                if (corr < d1_ptok_thresh()) {
-                    xksm_memory_free(&m);
-                    continue;
-                }
+            if (xksm_kv_get(h->x, ck, &corr, sizeof corr, &got) == XKSM_OK && got == sizeof corr &&
+                corr < d1_ptok_thresh()) {
+                xksm_memory_free(&m);
+                te_discarded++;
+                continue;
             }
         }
         const char *body = m.text;
@@ -1686,36 +2112,235 @@ static size_t ptok_format(const hctx *h, ptok_acc *a, const char *sid, size_t bu
         }
         buf clean = {0};
         sanitize_excerpt(body, bl, &clean);
-        char t[40], head[512];
-        fmt_time(m.event_us != XKSM_TIME_NONE ? m.event_us : m.created_us, t);
-        int hl = snprintf(head, sizeof head,
-                          "[token %llu | %u-gram \"%s\" | %u occurrences | memory %lld | %s | %s%s%s"
-                          " | session %.8s]\n",
-                          (unsigned long long)a->h[i].pos, a->h[i].k, a->h[i].gram, a->h[i].occ,
-                          (long long)m.id, t, har[0] ? har : "-", role[0] ? "/" : "", role,
-                          msid[0] ? msid : "-");
-        size_t hn = clamp_sn(hl, sizeof head);
-        size_t need = hn + clean.n + 1u;
+        if (!clean.n || is_structural_garbage(clean.p, clean.n)) {
+            free(clean.p);
+            xksm_memory_free(&m);
+            te_discarded++;
+            continue;
+        }
+        size_t ms = 0, me = 0, ws = 0, we = clean.n;
+        if (!ptok_find_gram_span(clean.p, clean.n, a->h[i].gram, &ms, &me)) {
+            ms = 0;
+            me = clean.n < 64u ? clean.n : 64u;
+        }
+        /* Zero-information echo filter: drop memories that add <= 4 bytes beyond the matched
+         * n-gram itself or verbatim-echo the current turn text. */
+        size_t match_bytes = me > ms ? (me - ms) : 0u;
+        if (clean.n <= match_bytes + 4u ||
+            (turn_text && turn_len > 0 && clean.n == turn_len &&
+             strncasecmp(clean.p, turn_text, clean.n) == 0)) {
+            free(clean.p);
+            xksm_memory_free(&m);
+            te_discarded++;
+            continue;
+        }
+        /* Cross-block dedup: skip if hook-context already printed the first 600 B containing this match */
+        if (in_ctx_block && ms < 540u) {
+            free(clean.p);
+            xksm_memory_free(&m);
+            continue;
+        }
+        if (slice_on)
+            ptok_extract_window(clean.p, clean.n, ms, me, span_cap, &ws, &we);
+
+        int is_pending = (a->h[i].flags & PTOK_F_PENDING) != 0;
+        int verbatim_tech = (a->h[i].k >= 5u && a->h[i].occ <= 2u && a->h[i].n_ident >= 1u);
+        double dual_cos = 0.60;
+        int tier = 1;
+
+        if (have_turn_vec && !is_pending) {
+            float mem_vec[512];
+            int has_mv = fetch_mem_vec(h->x, m.id, mem_vec, dim);
+            double turn_cos = has_mv ? ptok_vec_cos(mem_vec, turn_vec, dim) : 0.0;
+            if (turn_cos < 0.0)
+                turn_cos = 0.0;
+            double local_cos = a->h[i].cos > 0.0f ? (double)a->h[i].cos : 0.0;
+            /* Pillar 2: span-to-span local vector alignment (L2-normalized cosine) */
+            double span_cos = 0.0;
+            int has_span_cos = 0;
+            if (a->h[i].prompt_ctx[0] && we > ws) {
+                float pv[512], sv[512];
+                if (xksm_semantic_embed(h->x, a->h[i].prompt_ctx, strlen(a->h[i].prompt_ctx), pv,
+                                        dim) == XKSM_OK &&
+                    xksm_semantic_embed(h->x, clean.p + ws, we - ws, sv, dim) == XKSM_OK) {
+                    span_cos = ptok_vec_cos(pv, sv, dim);
+                    if (span_cos < 0.0)
+                        span_cos = 0.0;
+                    has_span_cos = 1;
+                }
+            }
+            if (has_mv || has_span_cos) {
+                double eff_local = has_span_cos && span_cos > local_cos ? span_cos : local_cos;
+                double eff_turn = has_mv
+                                      ? (has_span_cos && span_cos > turn_cos
+                                             ? (0.5 * turn_cos + 0.5 * span_cos)
+                                             : turn_cos)
+                                      : span_cos;
+                dual_cos = has_span_cos
+                               ? (0.45 * span_cos + 0.30 * local_cos + 0.25 * eff_turn)
+                               : (0.55 * local_cos + 0.45 * eff_turn);
+                int pass = verbatim_tech
+                               ? (eff_turn >= 0.14 && eff_local >= 0.16)
+                               : (eff_local >= min_local_cos && eff_turn >= min_turn_cos &&
+                                  dual_cos >= min_med_cos);
+                if (!pass) {
+                    free(clean.p);
+                    xksm_memory_free(&m);
+                    te_discarded++;
+                    continue;
+                }
+                /* Pillar 4: Tier classification & demand-paged promotion */
+                int was_staged = staged_ids && n_staged_ids &&
+                                 ptok_idset_has(staged_ids, *n_staged_ids, m.id);
+                if (dual_cos >= min_high_cos || verbatim_tech) {
+                    tier = 1;
+                } else if (was_staged) {
+                    tier = 3; /* promoted from local staging on recurring anchor */
+                    te_promoted++;
+                } else {
+                    if (staged_ids && n_staged_ids)
+                        ptok_idset_add(staged_ids, n_staged_ids, PTOK_STAGED_MAX, m.id);
+                    te_staged++;
+                    if (demand_only) {
+                        free(clean.p);
+                        xksm_memory_free(&m);
+                        continue;
+                    }
+                    tier = 2; /* 1-line micro-gloss */
+                }
+            }
+        }
+
+        double idf_gram = log2(1.0 + (double)a->h[i].k) / log2(2.0 + (double)a->h[i].occ);
+        double surp = a->h[i].inf_prob > 1e-9f ? -log2((double)a->h[i].inf_prob) : 0.0;
+        if (surp > 10.0)
+            surp = 10.0;
+        int64_t ev_t = m.event_us != XKSM_TIME_NONE ? m.event_us : m.created_us;
+        double age_days = now_t > ev_t ? (double)(now_t - ev_t) / (86400.0 * 1e6) : 0.0;
+        double recency = exp(-0.6931471805599453 * age_days / 30.0);
+        if (recency < 0.25)
+            recency = 0.25;
+        double score = dual_cos * idf_gram * (1.0 + 0.12 * surp) * recency;
+
+        ptok_cand *c = &cands[nc++];
+        c->hit = a->h[i];
+        c->mem = m;
+        c->clean = clean;
+        c->ms = ms;
+        c->me = me;
+        c->ws = ws;
+        c->we = we;
+        c->dual_cos = dual_cos;
+        c->score = score;
+        c->tier = tier;
+        memcpy(c->har, har, sizeof c->har);
+        memcpy(c->msid, msid, sizeof c->msid);
+        memcpy(c->role, role, sizeof c->role);
+    }
+
+    if (nc > 1u)
+        qsort(cands, nc, sizeof cands[0], ptok_cand_cmp);
+
+    buf blk = {0};
+    uint64_t seen_h[PTOK_MAX];
+    uint64_t seen_pos[PTOK_MAX];
+    size_t n_seen = 0, n_pos = 0, shown = 0;
+    size_t room = budget - (sizeof open - 1u) - (sizeof close - 1u);
+
+    for (size_t i = 0; i < nc && shown < max_anchors; ++i) {
+        ptok_cand *c = &cands[i];
+        /* Pillar 3: per-anchor cap = 1 (merge overlapping n-grams within +-3 tokens) */
+        int pos_dup = 0;
+        for (size_t j = 0; j < n_pos; ++j) {
+            uint64_t diff = c->hit.pos >= seen_pos[j] ? (c->hit.pos - seen_pos[j])
+                                                      : (seen_pos[j] - c->hit.pos);
+            if (diff <= 3u) {
+                pos_dup = 1;
+                break;
+            }
+        }
+        if (pos_dup)
+            continue;
+
+        buf payload = {0};
+        if (c->tier == 2) {
+            ptok_format_gloss(c->clean.p, c->clean.n, c->ms, c->me, 112u, &payload);
+            if (c->clean.n > 112u) {
+                char ptr[48];
+                int pn = snprintf(ptr, sizeof ptr, " [full: mem_%lld]", (long long)c->mem.id);
+                if (pn > 0)
+                    bput(&payload, ptr, clamp_sn(pn, sizeof ptr));
+            }
+        } else if (slice_on && (c->ws > 0 || c->we < c->clean.n)) {
+            const char *sl = c->clean.p + c->ws;
+            size_t sl_n = c->we - c->ws;
+            xksm_compress_result cr = {0};
+            if (sl_n > span_cap && env_size("XKSM_OPT_COMPRESS", 1) != 0) {
+                xksm_compress_opts co = {0};
+                co.target_ratio = 0.70;
+                if (xksm_compress_context(h->x, c->hit.prompt_ctx[0] ? c->hit.prompt_ctx : c->hit.gram,
+                                          sl, sl_n, &co, &cr) == XKSM_OK &&
+                    cr.text && cr.text_len > 0 && cr.text_len < sl_n) {
+                    sl = cr.text;
+                    sl_n = cr.text_len;
+                }
+            }
+            if (c->ws > 0)
+                bputs(&payload, "...");
+            bput(&payload, sl, sl_n);
+            if (c->we < c->clean.n) {
+                char ptr[48];
+                int pn = snprintf(ptr, sizeof ptr, "... [full: mem_%lld]", (long long)c->mem.id);
+                if (pn > 0)
+                    bput(&payload, ptr, clamp_sn(pn, sizeof ptr));
+            }
+            xksm_compress_free(&cr);
+        } else {
+            bput(&payload, c->clean.p, c->clean.n);
+        }
+
         uint64_t ch = 14695981039346656037ull;
-        for (size_t j = 0; j < clean.n; ++j)
-            ch = (ch ^ (uint8_t)clean.p[j]) * 1099511628211ull;
+        for (size_t j = 0; j < payload.n; ++j)
+            ch = (ch ^ (uint8_t)payload.p[j]) * 1099511628211ull;
         int dup = 0;
         for (size_t j = 0; j < n_seen; ++j)
-            dup |= seen_h[j] == ch;
-        if (clean.n && !dup && !is_structural_garbage(clean.p, clean.n) && blk.n + need <= room) { /* complete memory or nothing */
+            dup |= (seen_h[j] == ch);
+
+        char t[40], head[512];
+        fmt_time(c->mem.event_us != XKSM_TIME_NONE ? c->mem.event_us : c->mem.created_us, t);
+        const char *tlab = c->tier == 2 ? "gloss" : (c->tier == 3 ? "promoted" : "span");
+        int hl = snprintf(head, sizeof head,
+                          "[token %llu | %u-gram \"%s\" | %u occurrences | %s cos=%.2f | memory %lld "
+                          "| %s | %s%s%s | session %.8s]\n",
+                          (unsigned long long)c->hit.pos, c->hit.k, c->hit.gram, c->hit.occ, tlab,
+                          c->dual_cos, (long long)c->mem.id, t, c->har[0] ? c->har : "-",
+                          c->role[0] ? "/" : "", c->role, c->msid[0] ? c->msid : "-");
+        size_t hn = clamp_sn(hl, sizeof head);
+        size_t need = hn + payload.n + 1u;
+
+        if (payload.n && !dup && blk.n + need <= room) {
             if (n_seen < PTOK_MAX)
                 seen_h[n_seen++] = ch;
+            if (n_pos < PTOK_MAX)
+                seen_pos[n_pos++] = c->hit.pos;
             bput(&blk, head, hn);
-            bput(&blk, clean.p, clean.n);
+            bput(&blk, payload.p, payload.n);
             bput(&blk, "\n", 1);
             if (shown_ids)
-                shown_ids[shown] = m.id;
-            tok_used += (clean.n + 3u) / 4u;
+                shown_ids[shown] = c->mem.id;
+            if (shown_tiers)
+                shown_tiers[shown] = (uint8_t)c->tier;
             shown++;
         }
-        free(clean.p);
-        xksm_memory_free(&m);
+        free(payload.p);
     }
+
+    for (size_t i = 0; i < nc; ++i) {
+        free(cands[i].clean.p);
+        xksm_memory_free(&cands[i].mem);
+    }
+    if (h->x && h->x->art && (te_staged || te_promoted || te_discarded))
+        art_telem_record_opt_prefetch(h->x->art, te_staged, te_promoted, te_discarded);
     if (shown) {
         bput(out, open, sizeof open - 1u);
         bput(out, blk.p, blk.n);
@@ -1784,18 +2409,53 @@ static void d1_corr_enqueue(const hctx *h, const xksm_id *ids, size_t n, const c
 }
 
 static size_t ptok_inject(const hctx *h, const char *sid, const char *text, size_t len,
-                          uint64_t turn, buf *ctx)
+                          uint64_t turn, const xksm_id *ctx_ids, size_t n_ctx_ids, buf *ctx)
 {
-    size_t cap = env_size("XKSM_PTOK_CHARS", 65536);
-    if (cap > 65536)
-        cap = 65536;
-    if (ctx->n >= cap)
+    /* Pillar 3: adaptive B*(q) budget scaling when XKSM_PTOK_CHARS is not explicitly pinned */
+    const char *cap_env = getenv("XKSM_PTOK_CHARS");
+    size_t ptok_budget = 1600u;
+    size_t max_anchors = 3u;
+    if (cap_env && *cap_env) {
+        size_t cap = env_size("XKSM_PTOK_CHARS", 1600u);
+        if (cap > 65536u)
+            cap = 65536u;
+        if (ctx->n >= cap)
+            return 0;
+        ptok_budget = cap - ctx->n;
+        max_anchors = 5u;
+    } else if (sid && *sid) {
+        char bk[256], bv[96] = {0};
+        size_t bl = 0;
+        snprintf(bk, sizeof bk, "%s:last_budget:%s", h->harness, sid);
+        if (xksm_kv_get(h->x, bk, bv, sizeof bv - 1u, &bl) == XKSM_OK && bl > 0) {
+            unsigned tier = 1u, tbud = 2048u;
+            long long reuse_id = 0;
+            if (sscanf(bv, "%u %u %lld", &tier, &tbud, &reuse_id) >= 2) {
+                (void)tbud;
+                if (tier == 0u) {
+                    if (reuse_id > 0 && env_size("XKSM_PTOK_CROSS_DEDUP", 1) != 0)
+                        return 0; /* verified prior-solution reuse already covers the turn */
+                    ptok_budget = 600u;
+                    max_anchors = 2u;
+                } else if (tier >= 2u) {
+                    ptok_budget = 3000u;
+                    max_anchors = 5u;
+                } else {
+                    ptok_budget = 1600u;
+                    max_anchors = 3u;
+                }
+            }
+        }
+        if (env_size("XKSM_PTOK_SLICE", 1) == 0 && ptok_budget < 2048u)
+            ptok_budget = 2048u; /* legacy complete-memory opt-out needs room for full record */
+    }
+    if (ptok_budget < 256u)
         return 0;
+
     ptok_acc a = {0};
     ptok_pending_take(h, sid, &a);
     ptok_collect(h, sid, text, len, &a);
-    /* every turn gets its block (default cooldown 0); an opt-in cooldown is honoured exactly as
-     * for the regular recall block */
+
     xksm_config cfg;
     xksm_config_load(&cfg);
     uint64_t cd = (uint64_t)(cfg.turn_recall_cooldown > 0 ? cfg.turn_recall_cooldown : 0);
@@ -1808,9 +2468,36 @@ static size_t ptok_inject(const hctx *h, const char *sid, const char *text, size
                 a.h[w++] = a.h[i];
         a.n = w;
     }
+
+    int sess_dedup = env_size("XKSM_PTOK_SESSION_DEDUP", 1) != 0;
+    int64_t seen_ids[PTOK_SEEN_MAX];
+    size_t n_seen = (sess_dedup && sid && *sid)
+                        ? ptok_idset_load(h, "ptok_seen", sid, seen_ids, PTOK_SEEN_MAX)
+                        : 0;
+    int64_t staged_ids[PTOK_STAGED_MAX];
+    size_t n_staged = (sid && *sid)
+                          ? ptok_idset_load(h, "ptok_staged", sid, staged_ids, PTOK_STAGED_MAX)
+                          : 0;
+    size_t n_staged_before = n_staged;
+
     xksm_id ids[PTOK_MAX];
-    size_t shown = ptok_format(h, &a, sid, cap - ctx->n, ids, ctx);
+    uint8_t tiers[PTOK_MAX];
+    size_t shown = ptok_format(h, &a, sid, text, len, ptok_budget, max_anchors, ctx_ids, n_ctx_ids,
+                               seen_ids, n_seen, staged_ids, &n_staged, ids, tiers, ctx);
     ptok_acc_free(&a);
+    if (n_staged != n_staged_before && sid && *sid)
+        ptok_idset_save(h, "ptok_staged", sid, staged_ids, n_staged);
+    if (shown && sess_dedup && sid && *sid) {
+        size_t n_seen_before = n_seen;
+        for (size_t i = 0; i < shown; ++i) {
+            /* Full/promoted spans enter session-seen forever until compaction; Tier-2 glosses stay
+             * eligible for promotion if the same anchor recurs on a subsequent turn. */
+            if (tiers[i] != 2u)
+                ptok_idset_add(seen_ids, &n_seen, PTOK_SEEN_MAX, ids[i]);
+        }
+        if (n_seen != n_seen_before)
+            ptok_idset_save(h, "ptok_seen", sid, seen_ids, n_seen);
+    }
     if (shown && cd && sid && *sid)
         inj_record(h, sid, inj, &ninj, ids, shown, turn);
     if (shown) {
@@ -2428,7 +3115,9 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                                 size_t k_override, size_t cap_override, int track_session,
                                 int64_t after_us, int64_t before_us, int64_t as_of_us,
                                 uint64_t budget_us, double recency_override,
-                                const char *cross_override, FILE *explain_out, buf *out)
+                                const char *cross_override, FILE *explain_out,
+                                xksm_id *emitted_out, size_t *n_emitted_out, size_t emitted_cap,
+                                buf *out)
 {
     double t_eval0 = xksm__now_s();
     xksm_config cfg;
@@ -3011,6 +3700,11 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                         inj_record(h, session, inj, &ninj, emitted, shown, turn);
                     if (track_session && !explain_out)
                         d1_corr_enqueue(h, emitted, shown, query);
+                    if (emitted_out && n_emitted_out && emitted_cap) {
+                        size_t cp = shown < emitted_cap ? shown : emitted_cap;
+                        memcpy(emitted_out, emitted, cp * sizeof *emitted);
+                        *n_emitted_out = cp;
+                    }
                 }
             } else {
                 shown = nsel;
@@ -3071,10 +3765,14 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
 static size_t turn_context_block(const hctx *h, const char *query, const char *session,
                                  const char *cwd, uint64_t turn, int is_mid_turn,
                                  size_t k_override, size_t cap_override, int track_session,
+                                 xksm_id *emitted_out, size_t *n_emitted_out, size_t emitted_cap,
                                  buf *out)
 {
+    if (n_emitted_out)
+        *n_emitted_out = 0;
     return turn_context_eval(h, query, session, cwd, turn, is_mid_turn, k_override, cap_override,
-                             track_session, 0, 0, 0, 0, -1.0, NULL, NULL, out);
+                             track_session, 0, 0, 0, 0, -1.0, NULL, NULL, emitted_out,
+                             n_emitted_out, emitted_cap, out);
 }
 
 /* ---- Claude Code, AGY and Cursor hook --------------------------------------------------- */
@@ -3431,8 +4129,11 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
         xksm_telemetry pre_t = {0};
         (void)xksm_telemetry_get(h->x, &pre_t);
         double t_rec0 = xksm__now_s();
-        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, is_mid_turn, 0, 0, 1, &ctx);
-        shown += ptok_inject(h, sid, bs(&q), q.n, turn, &ctx);
+        xksm_id ctx_ids[64];
+        size_t n_ctx_ids = 0;
+        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, is_mid_turn, 0, 0, 1, ctx_ids,
+                                          &n_ctx_ids, 64u, &ctx);
+        shown += ptok_inject(h, sid, bs(&q), q.n, turn, ctx_ids, n_ctx_ids, &ctx);
         record_hook_telemetry(h->x, h->harness, "PreInvocation", sid, bs(&q), shown,
                               shown ? &ctx : NULL, t_rec0, &pre_t);
         prof("recall", pt);
@@ -3554,8 +4255,11 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
         xksm_telemetry pre_t = {0};
         (void)xksm_telemetry_get(h->x, &pre_t);
         double t_rec0 = xksm__now_s();
-        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, 0, 0, 0, 1, &ctx);
-        shown += ptok_inject(h, sid, bs(&hi->prompt), hi->prompt.n, turn, &ctx);
+        xksm_id ctx_ids[64];
+        size_t n_ctx_ids = 0;
+        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, 0, 0, 0, 1, ctx_ids,
+                                          &n_ctx_ids, 64u, &ctx);
+        shown += ptok_inject(h, sid, bs(&hi->prompt), hi->prompt.n, turn, ctx_ids, n_ctx_ids, &ctx);
         record_hook_telemetry(h->x, h->harness, is_cursor ? "beforeSubmitPrompt" : "UserPromptSubmit",
                               sid, bs(&q), shown, shown ? &ctx : NULL, t_rec0, &pre_t);
         prof("recall", pt);
@@ -3630,8 +4334,12 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
         xksm_telemetry pre_t = {0};
         (void)xksm_telemetry_get(h->x, &pre_t);
         double t_rec0 = xksm__now_s();
-        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, 1, 0, 0, !(pre_turn_ev && !strcmp(h->harness, "omp")), &ctx);
-        shown += ptok_inject(h, sid, bs(&q), q.n, turn, &ctx);
+        xksm_id ctx_ids[64];
+        size_t n_ctx_ids = 0;
+        size_t shown = turn_context_block(h, bs(&q), sid, cwd, turn, 1, 0, 0,
+                                          !(pre_turn_ev && !strcmp(h->harness, "omp")), ctx_ids,
+                                          &n_ctx_ids, 64u, &ctx);
+        shown += ptok_inject(h, sid, bs(&q), q.n, turn, ctx_ids, n_ctx_ids, &ctx);
         const char *ev_label = pre_tool_ev   ? "PreToolUse"
                                : pre_turn_ev ? "PreTurn"
                                : is_cursor   ? "postToolUse"
@@ -3930,7 +4638,7 @@ int xksm_cli_context(int argc, char **argv)
         double t_rec0 = xksm__now_s();
         size_t shown = turn_context_eval(&h, bs(&in), sid, cwd, turn, mid, ko, co, mid, after_us,
                                          before_us, as_of_us, budget_us, rec_days, cross, NULL,
-                                         &out);
+                                         NULL, NULL, 0, &out);
         record_hook_telemetry(x, har, mid ? "context:turn" : "context", sid, bs(&in), shown,
                               shown ? &out : NULL, t_rec0, &pre_t);
         if (shown)
@@ -4017,7 +4725,7 @@ int xksm_cli_explain(int argc, char **argv)
     int rc = 1;
     if (x && hctx_init(&h, x, har)) {
         (void)turn_context_eval(&h, bs(&q), sid, cwd, 1, mid, ko, co, 0, after_us, before_us,
-                                as_of_us, budget_us, rec_days, cross, stdout, NULL);
+                                as_of_us, budget_us, rec_days, cross, stdout, NULL, NULL, 0, NULL);
         xksm_sched_stats ss = {0};
         if (xksm_sched_get_stats(x, &ss) == XKSM_OK)
             printf("scheduler: crossover=%llu lex_tail=%llu rebuild_rec=%d last_query=%.1fus "
