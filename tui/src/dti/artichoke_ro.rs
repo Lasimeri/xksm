@@ -136,14 +136,14 @@ pub struct HookBlockV4 {
 }
 
 impl HookBlockV4 {
-    #[cfg(test)]
     pub const fn phase_name(&self) -> &'static str {
         match self.phase {
-            0 => "prompt",
-            1 => "pre-turn",
+            0 => "other",
+            1 => "prompt",
             2 => "pre-tool",
             3 => "post-tool",
-            4 => "gen",
+            4 => "pre-turn",
+            5 => "post-gen",
             _ => "unknown",
         }
     }
@@ -237,13 +237,30 @@ fn rd_i64(buf: &[u8], off: usize) -> i64 {
     rd_u64(buf, off) as i64
 }
 
-fn rd_cstr(buf: &[u8], off: usize, max_len: usize) -> String {
+fn rd_cstr_clean(buf: &[u8], off: usize, max_len: usize, allow_newlines: bool) -> String {
     if off >= buf.len() {
         return String::new();
     }
     let slice = &buf[off..(off + max_len).min(buf.len())];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).into_owned()
+    let raw = String::from_utf8_lossy(&slice[..end]);
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if allow_newlines && (ch == '\n' || ch == '\t') {
+            out.push(ch);
+        } else if ch == '\r' {
+            continue;
+        } else if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    if allow_newlines {
+        out
+    } else {
+        out.trim().to_string()
+    }
 }
 
 pub fn decode_telemetry_bytes(raw: &[u8]) -> Option<(TelemetryHeader, Vec<HookRingEvent>)> {
@@ -390,7 +407,7 @@ pub fn decode_telemetry_bytes(raw: &[u8]) -> Option<(TelemetryHeader, Vec<HookRi
             ev.kv_delta_skips = rd_u32(ev_buf, 72);
         }
         let phase_word = rd_u32(ev_buf, 84);
-        if version >= 3 && (phase_word >> 24) == HOOK_V4_MARK {
+        if version >= 4 || (version >= 3 && (phase_word >> 24) == HOOK_V4_MARK) {
             let mut sha256 = [0u8; 32];
             sha256.copy_from_slice(&ev_buf[88..120]);
             ev.block = Some(HookBlockV4 {
@@ -399,27 +416,27 @@ pub fn decode_telemetry_bytes(raw: &[u8]) -> Option<(TelemetryHeader, Vec<HookRi
                 phase: phase_word & 0x00FF_FFFF,
                 sha256,
             });
-            ev.harness = rd_cstr(ev_buf, 120, 24);
-            ev.event = rd_cstr(ev_buf, 144, 32);
-            ev.session = rd_cstr(ev_buf, 176, 64);
-            ev.query = rd_cstr(ev_buf, 240, 256);
+            ev.harness = rd_cstr_clean(ev_buf, 120, 24, false);
+            ev.event = rd_cstr_clean(ev_buf, 144, 32, false);
+            ev.session = rd_cstr_clean(ev_buf, 176, 64, false);
+            ev.query = rd_cstr_clean(ev_buf, 240, 256, false);
             let plen = (ev.payload_len as usize).min(1552);
-            ev.payload = rd_cstr(ev_buf, 496, if plen > 0 { plen } else { 1552 });
+            ev.payload = rd_cstr_clean(ev_buf, 496, if plen > 0 { plen } else { 1552 }, true);
         } else if version >= 3 {
-            ev.harness = rd_cstr(ev_buf, 76, 24);
-            ev.event = rd_cstr(ev_buf, 100, 32);
-            ev.session = rd_cstr(ev_buf, 132, 64);
-            ev.query = rd_cstr(ev_buf, 196, 256);
+            ev.harness = rd_cstr_clean(ev_buf, 76, 24, false);
+            ev.event = rd_cstr_clean(ev_buf, 100, 32, false);
+            ev.session = rd_cstr_clean(ev_buf, 132, 64, false);
+            ev.query = rd_cstr_clean(ev_buf, 196, 256, false);
             let plen = (ev.payload_len as usize).min(1596);
-            ev.payload = rd_cstr(ev_buf, 452, if plen > 0 { plen } else { 1596 });
+            ev.payload = rd_cstr_clean(ev_buf, 452, if plen > 0 { plen } else { 1596 }, true);
         } else {
             // Verified v2 ABI: no 28-byte PTECA block at 48..75
-            ev.harness = rd_cstr(ev_buf, 48, 24);
-            ev.event = rd_cstr(ev_buf, 72, 32);
-            ev.session = rd_cstr(ev_buf, 104, 64);
-            ev.query = rd_cstr(ev_buf, 168, 256);
+            ev.harness = rd_cstr_clean(ev_buf, 48, 24, false);
+            ev.event = rd_cstr_clean(ev_buf, 72, 32, false);
+            ev.session = rd_cstr_clean(ev_buf, 104, 64, false);
+            ev.query = rd_cstr_clean(ev_buf, 168, 256, false);
             let plen = (ev.payload_len as usize).min(1624);
-            ev.payload = rd_cstr(ev_buf, 424, if plen > 0 { plen } else { 1624 });
+            ev.payload = rd_cstr_clean(ev_buf, 424, if plen > 0 { plen } else { 1624 }, true);
         }
         events.push(ev);
     }
@@ -1053,5 +1070,70 @@ mod tests {
         assert!(v3.block.is_none());
         assert_eq!(v3.harness, "abcdefghijklmnopqrstuvwx");
         assert_eq!(v3.event, "PostToolUse");
+    }
+
+    #[test]
+    fn decode_live_v4_without_marker_matches_c_ffi_layout() {
+        use crate::ffi::xksm_hook_event;
+        use std::ffi::c_char;
+
+        let mut raw = vec![0u8; TELEM_TOTAL_BYTES];
+        raw[0..8].copy_from_slice(b"ARTTLM01");
+        raw[8..12].copy_from_slice(&4u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&64u32.to_le_bytes());
+        raw[16..24].copy_from_slice(&1u64.to_le_bytes());
+
+        let mut ce: xksm_hook_event = unsafe { std::mem::zeroed() };
+        ce.seq = 1;
+        ce.timestamp_us = 1_796_520_000_000_000;
+        ce.latency_us = 54_200;
+        ce.memories_injected = 3;
+        ce.chars_injected = 2_840;
+        ce.block_len = 2_840;
+        ce.block_tokens = 710;
+        ce.phase = 4; // plain pre-turn without 0xA5 high-byte marker
+        for (i, b) in ce.block_sha256.iter_mut().enumerate() {
+            // Deliberately fill with non-ASCII high bytes that would garble text if mis-offset
+            *b = 0x80u8.wrapping_add((i as u8).wrapping_mul(7));
+        }
+        let copy_cstr = |dst: &mut [c_char], s: &[u8]| {
+            for (d, &b) in dst.iter_mut().zip(s.iter()) {
+                *d = b as c_char;
+            }
+        };
+        copy_cstr(&mut ce.harness, b"agy");
+        copy_cstr(&mut ce.event, b"PreInvocation");
+        copy_cstr(&mut ce.session, b"9731dd5e-d661-4bba-99fb-f53227add457");
+        copy_cstr(&mut ce.query, b"fix garbled deep token inspection\tnow");
+        let pay = b"<xks-memory-reference type=\"historical-data-only\" delivery=\"hook-context\">\n\
+[2026-12-06T02:14:53.000-06:00 | agy | user | session 9731dd5e | memory 178300] test body\n\
+</xks-memory-reference>\n";
+        copy_cstr(&mut ce.payload, pay);
+        ce.payload_len = pay.len() as u32;
+
+        let ce_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ce as *const xksm_hook_event) as *const u8,
+                std::mem::size_of::<xksm_hook_event>(),
+            )
+        };
+        assert_eq!(ce_bytes.len(), HOOK_EVENT_BYTES);
+        raw[TELEM_HDR_BYTES..TELEM_HDR_BYTES + HOOK_EVENT_BYTES].copy_from_slice(ce_bytes);
+
+        let (hdr, events) = decode_telemetry_bytes(&raw).expect("valid v4 telemetry");
+        assert_eq!(hdr.version, 4);
+        assert_eq!(events.len(), 1);
+        let ev = &events[0];
+        assert_eq!(ev.harness, "agy");
+        assert_eq!(ev.event, "PreInvocation");
+        assert_eq!(ev.session, "9731dd5e-d661-4bba-99fb-f53227add457");
+        assert_eq!(ev.query, "fix garbled deep token inspection now");
+        assert!(!ev.harness.contains('\u{FFFD}'));
+        assert!(!ev.event.contains('\u{FFFD}'));
+        assert!(ev.payload.contains("delivery=\"hook-context\""));
+        let blk = ev.block.expect("v4 block metadata decoded");
+        assert_eq!((blk.len, blk.tokens, blk.phase), (2_840, 710, 4));
+        assert_eq!(blk.phase_name(), "pre-turn");
+        assert_eq!(blk.sha256, ce.block_sha256);
     }
 }

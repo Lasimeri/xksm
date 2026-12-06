@@ -226,30 +226,6 @@ impl ScreenBuffer {
         used.max(1)
     }
 
-    /// Tactical corner-bracket target-lock reticle (`┌─` `─┐` `└─` `─┘` + bottom/side `┼` ticks,
-    /// preserving the top border title cleanly).
-    pub fn draw_reticle(&mut self, r: Rect, fg: u32, bg: u32) {
-        if r.w < 6 || r.h < 2 {
-            return;
-        }
-        let st = Style::new(fg, bg, ATTR_BOLD);
-        self.set(r.x, r.y, '┌', st);
-        self.set(r.x + 1, r.y, '─', st);
-        self.set(r.x + r.w - 2, r.y, '─', st);
-        self.set(r.x + r.w - 1, r.y, '┐', st);
-        self.set(r.x, r.y + r.h - 1, '└', st);
-        self.set(r.x + 1, r.y + r.h - 1, '─', st);
-        self.set(r.x + r.w - 2, r.y + r.h - 1, '─', st);
-        self.set(r.x + r.w - 1, r.y + r.h - 1, '┘', st);
-        let mid_x = r.x + r.w / 2;
-        self.set(mid_x, r.y + r.h - 1, '┼', st);
-        if r.h >= 3 {
-            let mid_y = r.y + r.h / 2;
-            self.set(r.x, mid_y, '┼', st);
-            self.set(r.x + r.w - 1, mid_y, '┼', st);
-        }
-    }
-
     /// Blit this cell grid onto xksm-tui's `Screen` inside `area`, mapping ANSI styles 1-to-1.
     pub fn blit_to_screen(&self, scr: &mut Screen, area: crate::term::Rect) {
         let rows = self.height.min(area.h as usize);

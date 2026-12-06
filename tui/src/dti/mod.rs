@@ -231,19 +231,54 @@ pub fn build_state(art_dir: &Path) -> AppState {
     }
 }
 
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn hex_sha256(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}"));
+    }
+    s
+}
+
 fn export_redacted_jsonl(app: &AppState, out_path: &Path) -> io::Result<usize> {
     let mut f = File::create(out_path)?;
     for e in &app.entries {
+        let (blen, btoks, phase, bsha) = match e.block {
+            Some(b) => (b.len, b.tokens, b.phase_name(), hex_sha256(&b.sha256)),
+            None => (e.chars_injected, 0, "legacy", String::new()),
+        };
         writeln!(
             f,
-            "{{\"seq\":{},\"timestamp_us\":{},\"harness\":\"{}\",\"event\":\"{}\",\"augmentation\":\"{}\",\"verdict\":\"{}\",\"memories\":{},\"asc_id_locked\":{},\"kv_delta_skips\":{}}}",
+            "{{\"seq\":{},\"timestamp_us\":{},\"harness\":\"{}\",\"event\":\"{}\",\"session\":\"{}\",\"phase\":\"{}\",\"augmentation\":\"{}\",\"verdict\":\"{}\",\"memories\":{},\"block_len\":{},\"block_tokens\":{},\"block_sha256\":\"{}\",\"asc_id_locked\":{},\"kv_delta_skips\":{}}}",
             e.seq,
             e.timestamp_us,
-            e.harness.replace('"', "'"),
-            e.event.replace('"', "'"),
-            e.inspection.sig.label(),
-            e.inspection.verdict.label(),
+            json_escape(&e.harness),
+            json_escape(&e.event),
+            json_escape(&e.session),
+            phase,
+            json_escape(e.inspection.sig.label()),
+            json_escape(e.inspection.verdict.label()),
             e.memories_injected,
+            blen,
+            btoks,
+            bsha,
             e.inspection.asc_id_locked,
             e.kv_delta_skips
         )?;
@@ -284,5 +319,6 @@ mod tests {
                 }
             }
         }
+        assert_eq!(json_escape("a\"b\\c\n\x07"), "a\\\"b\\\\c\\n\\u0007");
     }
 }

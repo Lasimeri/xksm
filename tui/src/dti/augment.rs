@@ -328,7 +328,13 @@ pub fn inspect_payload(event_name: &str, payload: &str, chars_injected: u32) -> 
             continue;
         }
         if let Some(mref) = parse_memory_header_line(t, cur_pool) {
-            let eff_pool = if mref.role.contains("/code") { "code" } else { mref.pool };
+            let eff_pool = if mref.pool == "ptok" {
+                "ptok"
+            } else if mref.role.contains("/code") {
+                "code"
+            } else {
+                mref.pool
+            };
             if eff_pool == "code" {
                 has_code_pool = true;
                 if let Some(prev) = prev_c {
@@ -337,7 +343,7 @@ pub fn inspect_payload(event_name: &str, payload: &str, chars_injected: u32) -> 
                     }
                 }
                 prev_c = Some(mref.mem_id);
-            } else {
+            } else if eff_pool == "verbal" {
                 has_verbal_pool = true;
                 if let Some(prev) = prev_v {
                     if mref.mem_id < prev {
@@ -390,14 +396,34 @@ fn parse_memory_header_line(line: &str, pool: &'static str) -> Option<RecalledMe
     if parts.len() < 4 {
         return None;
     }
-    let last = parts.last()?;
-    let id_str = last.strip_prefix("memory ")?.trim();
-    let mem_id = id_str.parse::<i64>().ok()?;
-    let sess_part = parts[parts.len() - 2]
-        .strip_prefix("session ")
-        .unwrap_or("-")
-        .trim()
-        .to_string();
+    let mem_id = parts
+        .iter()
+        .find_map(|p| p.trim().strip_prefix("memory ")?.trim().parse::<i64>().ok())?;
+    let sess_part = parts
+        .iter()
+        .find_map(|p| p.trim().strip_prefix("session ").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "-".to_string());
+    if parts[0].trim().starts_with("token ") {
+        let (harness, role) = parts
+            .iter()
+            .skip(4)
+            .find_map(|p| {
+                let t = p.trim();
+                if t.starts_with("session ") || t.contains('T') {
+                    return None;
+                }
+                let (h, r) = t.split_once('/')?;
+                Some((h.to_string(), r.to_string()))
+            })
+            .unwrap_or_else(|| ("-".to_string(), "ptok".to_string()));
+        return Some(RecalledMemoryRef {
+            mem_id,
+            pool: "ptok",
+            harness,
+            role,
+            session_prefix: sess_part,
+        });
+    }
     let (harness, role) = if parts.len() >= 5 {
         (parts[1].trim().to_string(), parts[2].trim().to_string())
     } else {
@@ -579,6 +605,7 @@ pub struct TimelineEntry {
     pub kv_delta_skips: u32,
     pub query: String,
     pub payload: String,
+    pub block: Option<crate::dti::artichoke_ro::HookBlockV4>,
     pub inspection: AugInspection,
 }
 
@@ -616,6 +643,7 @@ impl TimelineEntry {
             kv_delta_skips: ev.kv_delta_skips,
             query: ev.query.clone(),
             payload: ev.payload.clone(),
+            block: ev.block,
             inspection,
         }
     }
@@ -755,7 +783,14 @@ mod ptok_tests {
                  [token 5 | 6-gram \"cd media 1tb nvme dti v\" | 42 occurrences | memory 175488 | 2026-12-05T10:36:24.400-06:00 | claude-code/tool_result | session f3d44d60]\n\
                  body text\n\
                  [token 17 | 3-gram \"grep n 1\" | 7 occurrences | memory 34720 | 2026-11-15T07:12:12.452-06:00 | claude-code/tool_use | session 56087f3e]\n";
-        assert_eq!(inspect_payload("PreToolUse", p, p.len() as u32).sig, AugSignature::PerTokenNgram);
+        let insp = inspect_payload("PreToolUse", p, p.len() as u32);
+        assert_eq!(insp.sig, AugSignature::PerTokenNgram);
+        assert!(insp.asc_id_locked);
+        assert_eq!(insp.memories.len(), 2);
+        assert_eq!(insp.memories[0].mem_id, 175488);
+        assert_eq!(insp.memories[0].pool, "ptok");
+        assert_eq!(insp.memories[0].harness, "claude-code");
+        assert_eq!(insp.memories[1].mem_id, 34720);
         let r = parse_ptok_records(p);
         assert_eq!(r.len(), 2);
         assert_eq!(r[0], PtokRecord { token: 5, k: 6, gram: "cd media 1tb nvme dti v".into(), occ: 42, mem_id: 175488 });

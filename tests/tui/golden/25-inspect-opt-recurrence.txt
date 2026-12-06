@@ -4,15 +4,15 @@
  PASSIVE RO (No TLS MITM) | avx2+fma3+f16c | Store v4 #0 | Aug 0/0 | Skips 0                                                                                                          CACHE: UNVERIFIED
   1 Live Stream   2 Token Dossier   3 KV-Cache   4 Telemetry   5 Export   6 Token Flow  [7 Opt & Recurrence]                                                                                    LIVE V7
 ╔═ INPUT OPTIMIZER (LLMLingua-2 + Obs Masking + Prefetch) ═════════════════════════════════════════╗╔═ OUTPUT OPTIMIZER (Budget Classifier B*(q) + Reuse) ═════════════════════════════════════════════╗
-║ STATISTICAL COMPRESSION U(t_i) = aR + bN + gI + dC - lD                                          ║║ ADAPTIVE REASONING BUDGET B*(q) = min_b { b : P_hat(ok|q,b) >= tau }                             ║
-║ Calls: 0 | Tokens: 0 -> 0 (1.00x, 0.0% saved)                                                    ║║ LOW ( 512 tok) : 0 [░░░░░░░░░░░░░░░░░░░░] 0.0%                                                   ║
-║ Protected constraints/negation/numbers: 0 tok (never deleted by predictability)                  ║║ MED (2,048 tok) : 0 [░░░░░░░░░░░░░░░░░░░░] 0.0%                                                  ║
-║ TOOL OBSERVATION MASKING (JetBrains / Microsoft ACON)                                            ║║ HIGH (8,192 tok) : 0 [░░░░░░░░░░░░░░░░░░░░] 0.0%                                                 ║
+║ STATISTICAL COMPRESSION U(t_i) = aR + bN + gI + dC - lD                                          ║║ ADAPTIVE REASONING BUDGET B*(q) = min_b { b : P_hat >= tau }                                     ║
+║ Calls: 0 | Tokens: 0 -> 0 (1.00x, 0.0% saved)                                                    ║║ LOW  (  512 tok):     0 [░░░░░░░░░░░░░░░░░░░░]  0.0%                                             ║
+║ Protected constraints/negation/numbers: 0 tok (never deleted by predictability)                  ║║ MED  (2,048 tok):     0 [░░░░░░░░░░░░░░░░░░░░]  0.0%                                             ║
+║ TOOL OBSERVATION MASKING (JetBrains / Microsoft ACON)                                            ║║ HIGH (8,192 tok):     0 [░░░░░░░░░░░░░░░░░░░░]  0.0%                                             ║
 ║ Masked calls: 0 | 0 B -> 0 B (0.0% cut; lossless in Artichoke mem_XXXXXX)                        ║║ HISTORICAL REASONING REUSE & BF16 d1 CALIBRATION                                                 ║
-║ DEMAND-PAGED PREDICTIVE PREFETCH (0 cloud tokens staged)                                         ║║ Verified prior-solution reuse hits: 0 (bypasses redundant CoT)                                   ║
-║ Staged RAM: 0 | Promoted: 0 (0.0%) | Discarded locally: 0                                        ║║ Escalation: prior_retries > 0 auto-promotes tier; outcomes calibrate KV beta priors              ║
-║ CLI: xksm compress | xksm condense | xksm stream --recurrence                                    ║║ CLI: xksm budget [--tau 0.80] [--retries N] [--d1-model PATH] <query>                            ║
-║ Index base: infini.idx 0 tok | mgrams 0 | vocab 0                                                ║║ Ledger Audit CLI: xksm ledger-check (verifies SHA-256 chain & 0 plaintext)                       ║
+║ DEMAND-PAGED PREDICTIVE PREFETCH (0 cloud tokens staged)                                         ║║ Verified prior-solution reuse hits: 0 (skips redundant CoT)                                      ║
+║ Staged RAM: 0 | Promoted: 0 (0.0%) | Discarded locally: 0                                        ║║ Retries auto-escalate tier; outcomes calibrate KV beta priors                                    ║
+║ CLI: xksm compress | xksm condense | xksm stream --recurrence                                    ║║ CLI: xksm budget [--tau 0.80] [--retries N] <query>                                              ║
+║ Index base: infini.idx 0 tok | mgrams 0 | vocab 0                                                ║║ Audit: xksm ledger-check (SHA-256 chain & 0 plaintext)                                           ║
 ║                                                                                                  ║║                                                                                                  ║
 ║                                                                                                  ║║                                                                                                  ║
 ║                                                                                                  ║║                                                                                                  ║
@@ -55,15 +55,15 @@ Left/Right/v sub-view (1-7)  O Opt/Rec  F Flow  j/k sel  Enter dossier  [/] vec 
 3: 0+76=7,0,b 182+17=0,0,b
 4: 0+88=9,0 88+20=7,9,b 108+84=9,0 192+7=3,0,b 199+1=9,0
 5: 0+2=7,0 2+56=0,0,b 58+42=7,0 100+2=4,0 102+52=0,0,b 154+46=4,0
-6: 0+2=7,0 2+55=7,0,b 57+43=7,0 100+2=4,0 102+68=4,0,b 170+30=4,0
-7: 0+2=7,0 47+53=7,0 100+2=4,0 102+46=3,0 148+52=4,0
-8: 0+2=7,0 2+79=3,0 81+19=7,0 100+2=4,0 102+47=7,0 149+51=4,0
+6: 0+2=7,0 2+55=7,0,b 57+43=7,0 100+2=4,0 102+60=4,0,b 162+38=4,0
+7: 0+2=7,0 47+53=7,0 100+2=4,0 102+52=3,0 154+46=4,0
+8: 0+2=7,0 2+79=3,0 81+19=7,0 100+2=4,0 102+52=7,0 154+46=4,0
 9: 0+2=7,0 2+53=7,0,b 55+45=7,0 100+100=4,0
 10: 0+2=7,0 75+25=7,0 100+2=4,0 102+48=4,0,b 150+50=4,0
-11: 0+2=7,0 2+56=7,0,b 58+42=7,0 100+2=4,0 102+62=3,0 164+36=4,0
-12: 0+2=7,0 59+41=7,0 100+2=4,0 185+15=4,0
-13: 0+2=7,0 2+61=9,0 63+37=7,0 100+2=4,0 102+69=9,0 171+29=4,0
-14: 0+2=7,0 2+49=9,0 51+49=7,0 100+2=4,0 102+74=9,0 176+24=4,0
+11: 0+2=7,0 2+56=7,0,b 58+42=7,0 100+2=4,0 102+59=3,0 161+39=4,0
+12: 0+2=7,0 59+41=7,0 100+2=4,0 163+37=4,0
+13: 0+2=7,0 2+61=9,0 63+37=7,0 100+2=4,0 102+51=9,0 153+47=4,0
+14: 0+2=7,0 2+49=9,0 51+49=7,0 100+2=4,0 102+54=9,0 156+44=4,0
 15: 0+100=7,0 100+100=4,0
 16: 0+100=7,0 100+100=4,0
 17: 0+100=7,0 100+100=4,0

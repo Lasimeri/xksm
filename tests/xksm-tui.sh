@@ -179,7 +179,9 @@ reg_dump_tab() {
     w=$D/reg_dumptab
     [ -d "$w" ] && find "$w" -depth -delete
     mkdir -p "$w/xdg"
-    (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art) || return 1
+    (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art &&
+        printf 'lattice cache eviction\n' | XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
+        XKSM_STORE=fixture.art "$XKSM_CLI" context --harness agy --session sess-dti-1 --cwd /tmp/placeholder-project --cross-harness all > /dev/null) || return 1
     for tab in sessions recall search memories engine embedding store backup harnesses config hooks inspect dti opt recurrence flow; do
         XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
             LC_ALL=C.UTF-8 "$T" --dump-tab "$tab" --size 120x28 "$w/fixture.art" > "$w/dump-$tab.txt" || return 1
@@ -195,10 +197,15 @@ reg_dump_tab() {
     if grep -q 'max_per_session' "$w/dump-config.txt"; then return 1; fi
     grep -q 'Live Hook Monitor' "$w/dump-hooks.txt" || return 1
     grep -q 'LIVE TOKEN & CONTEXT AUGMENTATION STREAM' "$w/dump-inspect.txt" || return 1
+    grep -q 'agy' "$w/dump-inspect.txt" || return 1
+    grep -q 'Hook Context' "$w/dump-inspect.txt" || return 1
+    if grep -q 'Augmented: 0/' "$w/dump-inspect.txt"; then return 1; fi
+    if LC_ALL=C grep -q "$(printf '\357\277\275')" "$w/dump-inspect.txt"; then return 1; fi
     grep -q 'LIVE TOKEN & CONTEXT AUGMENTATION STREAM' "$w/dump-dti.txt" || return 1
     grep -q 'PTECA OBSERVABLE OUTPUT-STREAM RECURRENCE' "$w/dump-opt.txt" || return 1
     grep -q 'SAFETY GATE:' "$w/dump-recurrence.txt" || return 1
     grep -q 'BEFORE AUGMENTATION' "$w/dump-flow.txt" || return 1
+    grep -q 'lattice' "$w/dump-flow.txt" || return 1
 }
 
 # 7. Tab 2 explain overlay + Tab 4 lex.inv rebuild & artichoke bench + Tab 5 mirror & doctor

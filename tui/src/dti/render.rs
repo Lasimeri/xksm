@@ -330,7 +330,7 @@ fn render_timeline(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize, n
             pad_left("N-Grams(2/3/4)", 15),
             pad_right("N-Sub", 5),
             pad_right("Inf", 4),
-            pad_left("Augmentation", 12),
+            pad_left("Augmentation", 16),
             pad_left("Safety", 11),
             pad_right("Latency", 8)
         )
@@ -395,7 +395,7 @@ fn render_timeline(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize, n
                     pad_left(&mg, 15),
                     pad_right(&nsub, 5),
                     pad_right(&inf, 4),
-                    pad_left(e.inspection.sig.label(), 12),
+                    pad_left(e.inspection.sig.label(), 16),
                     pad_left(e.inspection.verdict.label(), 11),
                     pad_right(&lat, 8)
                 )
@@ -430,7 +430,6 @@ fn render_timeline(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize, n
     let right_w = w.saturating_sub(left_w);
     let lr = Rect::new(0, by, left_w, vis_h);
     buf.draw_box_single(lr, "SELECTED EVENT SUMMARY", FG_CYAN, FG_CYAN, BG_PANEL);
-    buf.draw_reticle(lr, FG_CYAN, BG_PANEL);
 
     if let Some(e) = app.selected_entry() {
         let lw = left_w.saturating_sub(4);
@@ -939,8 +938,8 @@ fn render_kv_audit(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize) {
     if app.auditor.turns.is_empty() && rows_avail >= 4 {
         let iw = w.saturating_sub(6);
         let msg = "No provider wire trace loaded. Live hook telemetry alone cannot prove remote prompt-cache hits.\n\
-                   To audit real Turn N-1 vs Turn N prefix reuse and cloud/rack cache survival, launch with:\n\
-                     dti-v --trace <requests.jsonl>   (or capture local proxy traffic via tools/cachewatch.c)";
+                   Use `xksm ledger-check` to audit append-only SHA-256 chain integrity across logged turns,\n\
+                   or capture proxy request traces to audit Turn N-1 vs Turn N prefix survival.";
         buf.put_wrapped(Rect::new(3, y + 5, iw, rows_avail.saturating_sub(1)), msg, Style::new(FG_DIM, BG_PANEL, 0));
     }
     for (i, t) in app.auditor.turns.iter().rev().take(rows_avail).enumerate() {
@@ -1017,46 +1016,53 @@ fn render_kv_audit(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize) {
         .filter(|e| e.event == "PostGen" && e.inspection.verdict == KvVerdict::PrefixBreach)
         .count();
     let bw = w.saturating_sub(4);
-    let lines = [
+    let kv_bot: [(&str, String, u32); 4] = [
         (
+            "Delta & Skips",
             format!(
-                "Prefix-Safe Delta Blocks: {}  |  Cooldown Deduplication Skips: {}  |  PostGen Silent Cues: {} ({} leaks)",
+                "{} prefix-safe blocks | {} cooldown dedup skips | {} PostGen silent cues ({} leaks)",
                 fmt_commas(app.snap.hdr.pteca_kv_prefix_preserved),
                 fmt_commas(app.snap.hdr.pteca_kv_delta_skips),
                 postgen_safe,
                 postgen_bad
             ),
             FG_CYAN,
-            ATTR_BOLD,
         ),
         (
-            "Cloud APIs Audited : Anthropic (cache_read/create) | OpenAI (cached_tokens) | Gemini (cachedContentTokenCount)".to_string(),
+            "Cloud APIs",
+            "Anthropic (cache_read/create) | OpenAI (cached_tokens) | Gemini (cachedContentTokenCount)".to_string(),
             FG_TITAN,
-            0,
         ),
         (
-            "Local Rack Audited : omp-gpu rack-flash (127.0.0.1:18098 -> :8095 split proxy) | inkblot-subagent (:8201 Q4 KV)".to_string(),
+            "Local Rack",
+            "omp-gpu rack-flash (127.0.0.1:18098 -> :8095 split proxy) | inkblot-subagent (:8201 Q4 KV)".to_string(),
             FG_DIM,
-            0,
         ),
         (
+            "Thrash Sentinel",
             format!(
-                "Thrash Sentinel    : {}  |  Current Prefix Buffer: {} ({} tokens)",
+                "{} | Current Prefix Buffer: {} ({} tokens)",
                 if app.auditor.thrash_alert_active { "ALARM ACTIVE" } else { "CLEAR (No accidental cache-busting pattern)" },
                 fmt_bytes(app.auditor.turns.last().map(|t| t.cur_len as u64).unwrap_or(0)),
                 fmt_commas(app.auditor.turns.last().map(|t| t.lcp_toks as u64).unwrap_or(0))
             ),
             if app.auditor.thrash_alert_active { FG_RED } else { FG_OK },
-            0,
         ),
     ];
     let mut sy = by + 1;
     let sy_lim = by + bot_h - 1;
-    for (txt, fg, attr) in &lines {
+    for (k, v, fg) in &kv_bot {
         if sy >= sy_lim {
             break;
         }
-        sy += buf.put_wrapped(Rect::new(2, sy, bw, sy_lim - sy), txt, Style::new(*fg, BG_PANEL, *attr));
+        sy += buf.put_kv_wrapped(
+            Rect::new(2, sy, bw, sy_lim - sy),
+            k,
+            15,
+            v,
+            Style::new(FG_DIM, BG_PANEL, ATTR_BOLD),
+            Style::new(*fg, BG_PANEL, 0),
+        );
     }
 }
 
@@ -1202,76 +1208,80 @@ fn render_shm(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize) {
         sl.ngrams_active as f64 / sl.ngrams_buckets as f64
     };
     let r_inner = rw.saturating_sub(4);
-    let right_rows = [
+    let slab_kvs: [(&str, String, u32); 5] = [
         (
-            format!("BINARY MEMORY SLABS (Total: {})", fmt_bytes(total_slab_bytes)),
-            FG_AMBER,
-            ATTR_BOLD,
-        ),
-        (
-            format!(
-                "  vocab.f16   : {:>9}  ({} words @ {}d F16)",
-                fmt_bytes(sl.vocab_bytes),
-                fmt_commas(sl.vocab_words),
-                sl.vocab_dim
-            ),
+            "vocab.f16",
+            format!("{:>9} ({} words @ {}d F16)", fmt_bytes(sl.vocab_bytes), fmt_commas(sl.vocab_words), sl.vocab_dim),
             FG_TITAN,
-            0,
         ),
         (
+            "ngrams.f16",
             format!(
-                "  ngrams.f16  : {:>9}  ({} buckets, {} full [{}])",
+                "{:>9} ({} buckets, {} full [{}])",
                 fmt_bytes(sl.ngrams_bytes),
                 fmt_compact(sl.ngrams_buckets as u64),
                 fmt_pct(sl.ngrams_active, sl.ngrams_buckets as u64),
                 bar(ng_fill, 6)
             ),
             FG_TITAN,
-            0,
         ),
         (
+            "mgrams.f16",
             format!(
-                "  mgrams.f16  : {:>9}  (bi {} | tri {} | quad {})",
+                "{:>9} (bi {} | tri {} | quad {})",
                 fmt_bytes(sl.mgrams_bytes),
                 fmt_compact(sl.mgrams_bi),
                 fmt_compact(sl.mgrams_tri),
                 fmt_compact(sl.mgrams_quad)
             ),
             FG_OK,
-            0,
         ),
         (
+            "infini.idx",
             format!(
-                "  infini.idx  : {:>9}  ({} tokens | {} memories)",
+                "{:>9} ({} tokens | {} memories)",
                 fmt_bytes(sl.infini_bytes),
                 fmt_compact(sl.infini_tokens),
                 fmt_commas(sl.infini_docs)
             ),
             FG_OK,
-            0,
         ),
         (
-            format!(
-                "  vectors.f16 : {:>9}  ({} slots @ {}d F16)",
-                fmt_bytes(sl.vectors_bytes),
-                fmt_commas(sl.vectors_slots),
-                sl.vectors_dim
-            ),
+            "vectors.f16",
+            format!("{:>9} ({} slots @ {}d F16)", fmt_bytes(sl.vectors_bytes), fmt_commas(sl.vectors_slots), sl.vectors_dim),
             FG_TITAN,
-            0,
         ),
+    ];
+    let sig_rows = [
         (String::new(), FG_DIM, 0),
         ("MONITORED AUGMENTATION SIGNATURES".to_string(), FG_CYAN, ATTR_BOLD),
-        ("  • delivery=\"hook-context\" & kv-cache=\"append-only-delta\"".to_string(), FG_OK, 0),
-        ("  • omp customType:\"xks-memory\" (append-only tail)".to_string(), FG_TITAN, 0),
-        ("  • hookSpecificOutput.additionalContext / injectSteps".to_string(), FG_TITAN, 0),
-        ("  • Ascending memory ID order per Verbal / Code pool".to_string(), FG_TITAN, 0),
-        ("  • PostGen silent local gen_cue (0 bytes emitted)".to_string(), FG_TITAN, 0),
-        (format!("  Store: {}", app.snap.store_dir.display()), FG_DIM, 0),
+        ("* delivery=\"hook-context\" & kv-cache=\"append-only-delta\"".to_string(), FG_OK, 0),
+        ("* omp customType:\"xks-memory\" (append-only tail)".to_string(), FG_TITAN, 0),
+        ("* hookSpecificOutput.additionalContext / injectSteps".to_string(), FG_TITAN, 0),
+        ("* Ascending memory ID order per Verbal / Code pool".to_string(), FG_TITAN, 0),
+        ("* PostGen silent local gen_cue (0 bytes emitted)".to_string(), FG_TITAN, 0),
     ];
     let mut ry = y + 1;
     let ry_lim = y + h - 1;
-    for (line, fg, attr) in &right_rows {
+    if ry < ry_lim {
+        let hdr_slabs = format!("BINARY MEMORY SLABS (Total: {})", fmt_bytes(total_slab_bytes));
+        buf.put_str(half + 2, ry, r_inner, &trunc_ellipsis(&hdr_slabs, r_inner), Style::new(FG_AMBER, BG_PANEL, ATTR_BOLD));
+        ry += 1;
+    }
+    for (k, v, fg) in &slab_kvs {
+        if ry >= ry_lim {
+            break;
+        }
+        ry += buf.put_kv_wrapped(
+            Rect::new(half + 2, ry, r_inner, ry_lim - ry),
+            k,
+            12,
+            v,
+            Style::new(FG_DIM, BG_PANEL, ATTR_BOLD),
+            Style::new(*fg, BG_PANEL, 0),
+        );
+    }
+    for (line, fg, attr) in &sig_rows {
         if ry >= ry_lim {
             break;
         }
@@ -1484,54 +1494,88 @@ fn render_export(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize) {
         FG_TITAN,
         BG_PANEL,
     );
-    let lines = [
-        (format!("Read-Only Memory Store : {}", app.snap.store_dir.display()), FG_CYAN, ATTR_BOLD),
+    let status_kvs: [(&str, String, u32); 4] = [
+        ("Memory Store (RO)", app.snap.store_dir.display().to_string(), FG_CYAN),
         (
-            format!(
-                "Wire Trace Input       : {}",
-                app.trace_path
-                    .as_deref()
-                    .unwrap_or("Live Artichoke telemetry.bin SHM (pass --trace <file.jsonl> for wire capture)")
-            ),
+            "Telemetry Source",
+            app.trace_path
+                .as_deref()
+                .unwrap_or("Live Artichoke telemetry.bin SHM (use `xksm ledger-check` for SHA-256 chain audit)")
+                .to_string(),
             FG_TITAN,
-            0,
         ),
         (
+            "Active Filters",
             format!(
-                "Active Filters         : Augmented Only = {}  |  Harness = {}  |  Refresh = {}",
+                "Augmented Only = {} | Harness = {} | Refresh = {}",
                 if app.aug_only { "ON" } else { "OFF" },
                 app.harness_filter(),
-                if app.paused { "PAUSED" } else { "LIVE (250 ms)" }
+                if app.paused { "PAUSED" } else { "LIVE" }
             ),
             FG_AMBER,
-            0,
         ),
         (
-            format!(
-                "Last Status            : {}",
-                if app.status_note.is_empty() { "Ready (all systems nominal)" } else { &app.status_note }
-            ),
+            "Last Status",
+            if app.status_note.is_empty() {
+                "Ready (all systems nominal)".to_string()
+            } else {
+                app.status_note.clone()
+            },
             FG_OK,
-            0,
         ),
-        (String::new(), FG_DIM, 0),
-        ("KEYBOARD CONTROLS (ZERO CONFLICTS ACROSS ALL VIEWS)".to_string(), FG_AMBER, ATTR_BOLD),
-        ("  1 .. 5         Jump directly to a view (or Tab / Left / Right to cycle)".to_string(), FG_TITAN, 0),
-        ("  Up / Down j/k  Move target-lock cursor across intercepted events (PgUp/PgDn by 10)".to_string(), FG_TITAN, 0),
-        ("  Enter          Open Token & F16 Vector Inspector for the locked event".to_string(), FG_TITAN, 0),
-        ("  [ / ]          Switch between multiple recalled memory vectors in View 2".to_string(), FG_TITAN, 0),
-        ("  f              Toggle Augmented-Only filter (hide non-augmented events)".to_string(), FG_TITAN, 0),
-        ("  h              Cycle Harness filter (all -> omp -> agy -> codex -> claude-code -> cursor)".to_string(), FG_TITAN, 0),
-        ("  Space          Pause / resume automatic 250 ms live telemetry refresh".to_string(), FG_TITAN, 0),
-        ("  r              Force immediate read-only reload of telemetry.bin and binary slabs".to_string(), FG_TITAN, 0),
-        ("  e              Export redacted inspection report to ./dti-v-export.jsonl".to_string(), FG_TITAN, 0),
-        ("  ?              Toggle quick-help & telemetry glossary popup from any view".to_string(), FG_TITAN, 0),
-        ("  q / Ctrl-C     Exit cleanly and restore terminal state".to_string(), FG_TITAN, 0),
     ];
-    let mut row = 0;
-    for (line, fg, attr) in &lines {
-        if row >= h.saturating_sub(2) { break; }
-        row += buf.put_wrapped(Rect::new(2, y + 1 + row, inner, h - 2 - row), line, Style::new(*fg, BG_PANEL, *attr));
+    let controls: [(&str, &str); 12] = [
+        ("Left / Right / v", "Cycle Tab 9 sub-views (1 Live .. 7 Opt & Recurrence)"),
+        ("O / F", "Jump directly to View 7 (Opt & Recurrence) or View 6 (Token Flow)"),
+        ("1 .. 9 / Tab", "Switch top-level xksm-tui tabs (Tab 9 = Deep Token Inspect)"),
+        ("Up / Down / j / k", "Move cursor across intercepted hook events (PgUp/PgDn by 10)"),
+        ("Enter / Esc", "Drill down Live -> Token Dossier -> Token Flow (Esc returns to Live)"),
+        ("[ / ]", "Cycle through recalled memory F16 vectors in View 2 Dossier"),
+        ("f", "Toggle Augmented-Only filter (hide non-augmented events)"),
+        ("h", "Cycle Harness filter (all -> omp -> agy -> codex -> claude-code -> cursor)"),
+        ("Space", "Pause / resume live telemetry refresh"),
+        ("r", "Force immediate read-only reload of telemetry.bin and binary slabs"),
+        ("e", "Export redacted JSONL report (SHA-256 metadata, 0 plaintext) -> ./dti-v-export.jsonl"),
+        ("? / q", "Toggle global xksm-tui help overlay / quit cleanly"),
+    ];
+    let mut row = 0usize;
+    let lim = h.saturating_sub(2);
+    for (k, v, fg) in &status_kvs {
+        if row >= lim {
+            break;
+        }
+        row += buf.put_kv_wrapped(
+            Rect::new(2, y + 1 + row, inner, lim - row),
+            k,
+            18,
+            v,
+            Style::new(FG_DIM, BG_PANEL, ATTR_BOLD),
+            Style::new(*fg, BG_PANEL, 0),
+        );
+    }
+    row += 1;
+    if row < lim {
+        buf.put_str(
+            2,
+            y + 1 + row,
+            inner,
+            &trunc_ellipsis("KEYBOARD CONTROLS (EMBEDDED TAB 9 INSPECT)", inner),
+            Style::new(FG_AMBER, BG_PANEL, ATTR_BOLD),
+        );
+        row += 1;
+    }
+    for (k, desc) in &controls {
+        if row >= lim {
+            break;
+        }
+        row += buf.put_kv_wrapped(
+            Rect::new(2, y + 1 + row, inner, lim - row),
+            k,
+            18,
+            desc,
+            Style::new(FG_CYAN, BG_PANEL, ATTR_BOLD),
+            Style::new(FG_TITAN, BG_PANEL, 0),
+        );
     }
 }
 
@@ -1546,8 +1590,8 @@ fn render_help_overlay(buf: &mut ScreenBuffer) {
     buf.draw_box_double(r, "QUICK HELP & TELEMETRY GLOSSARY (Esc or ? to close)", FG_AMBER, FG_TITAN, BG_MODAL);
     let iw = mw.saturating_sub(4);
     let lines = [
-        ("KEYS: [1-6] Views | [j/k] Select | [Enter] Inspect | [[/]] Next Vec", FG_CYAN),
-        ("      [f] Aug Filter | [h] Harness | [Space] Pause | [e] Export | [q] Quit", FG_CYAN),
+        ("KEYS: [Left/Right/v] Sub-Views (1-7) | [O] Opt/Rec | [F] Flow | [j/k] Sel", FG_CYAN),
+        ("      [Enter] Dossier | [[/]] Vec | [f] Aug | [h] Har | [Space] Pause | [e] Exp", FG_CYAN),
         ("", FG_DIM),
         ("M-Grams (Word)  : Multi-order word 2/3/4-gram F16 phrase vectors (mgrams.f16)", FG_AMBER),
         ("N-Grams (Char)  : Character 3..5-gram subword F16 OOV buckets (ngrams.f16)", FG_CYAN),
@@ -1655,7 +1699,7 @@ fn draw_chips(
             x = r.x;
         }
         if row >= r.h {
-            let more = format!("+{} more", toks.len() - i);
+            let more = format!(" +{} more", toks.len() - i);
             buf.put_str(r.x + r.w.saturating_sub(more.len()), r.y + r.h - 1, more.len(), &more, Style::new(FG_DIM, BG_PANEL, ATTR_BOLD));
             return r.h;
         }
@@ -1774,8 +1818,16 @@ fn render_flow(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize) {
     if rec_rows > 0 {
         let ry = py + 3 + chip_h - rec_rows;
         buf.put_str(half + 2, ry, rw, &trunc_ellipsis("PER-TOKEN N-GRAM RECORDS (tok | k | gram | occ | mem)", rw), Style::new(FG_CYAN, BG_PANEL, ATTR_BOLD));
+        let gw = rw.saturating_sub(36).clamp(10, 32);
         for (i, p) in ptok.iter().take(rec_rows - 1).enumerate() {
-            let line = format!("tok {:>4} | {:>2}w | {:<32.32} | {:>5} | #{}", p.token, p.k, p.gram, fmt_compact(p.occ), p.mem_id);
+            let line = format!(
+                "tok {:>4} | {:>2}w | {} | {:>5} | #{}",
+                p.token,
+                p.k,
+                pad_left(&p.gram, gw),
+                fmt_compact(p.occ),
+                p.mem_id
+            );
             buf.put_str(half + 2, ry + 1 + i, rw, &trunc_ellipsis(&line, rw), Style::new(order_fg(p.k), BG_PANEL, 0));
         }
     }
@@ -1980,70 +2032,82 @@ fn render_opt_loop(buf: &mut ScreenBuffer, app: &AppState, y: usize, h: usize) {
     let med_frac = th.opt_budget_med as f64 / b_tot as f64;
     let high_frac = th.opt_budget_high as f64 / b_tot as f64;
     let bw = rw.saturating_sub(36).clamp(6, 20);
-    let out_rows: [(String, u32, u32); 9] = [
-        ("ADAPTIVE REASONING BUDGET  B*(q) = min_b { b : P_hat(ok|q,b) >= tau }".to_string(), FG_AMBER, ATTR_BOLD),
+    let out_rows: [(String, u32, u32, bool); 9] = [
+        ("ADAPTIVE REASONING BUDGET  B*(q) = min_b { b : P_hat >= tau }".to_string(), FG_AMBER, ATTR_BOLD, false),
         (
             format!(
-                "  LOW   (  512 tok) : {:>6}  [{}] {}",
+                "LOW  (  512 tok): {:>5} [{}] {:>5}",
                 fmt_compact(th.opt_budget_low),
                 bar(low_frac, bw),
                 fmt_pct(th.opt_budget_low, b_tot)
             ),
             FG_OK,
             0,
+            true,
         ),
         (
             format!(
-                "  MED   (2,048 tok) : {:>6}  [{}] {}",
+                "MED  (2,048 tok): {:>5} [{}] {:>5}",
                 fmt_compact(th.opt_budget_med),
                 bar(med_frac, bw),
                 fmt_pct(th.opt_budget_med, b_tot)
             ),
             FG_CYAN,
             0,
+            true,
         ),
         (
             format!(
-                "  HIGH  (8,192 tok) : {:>6}  [{}] {}",
+                "HIGH (8,192 tok): {:>5} [{}] {:>5}",
                 fmt_compact(th.opt_budget_high),
                 bar(high_frac, bw),
                 fmt_pct(th.opt_budget_high, b_tot)
             ),
             FG_AMBER,
             0,
+            true,
         ),
-        ("HISTORICAL REASONING REUSE & BF16 d1 CALIBRATION".to_string(), FG_AMBER, ATTR_BOLD),
+        ("HISTORICAL REASONING REUSE & BF16 d1 CALIBRATION".to_string(), FG_AMBER, ATTR_BOLD, false),
         (
             format!(
-                "  Verified prior-solution reuse hits: {} (bypasses redundant CoT)",
+                "Verified prior-solution reuse hits: {} (skips redundant CoT)",
                 fmt_commas(th.opt_budget_reuse_hits)
             ),
             FG_OK,
             0,
+            false,
         ),
         (
-            "  Escalation: prior_retries > 0 auto-promotes tier; outcomes calibrate KV beta priors".to_string(),
+            "Retries auto-escalate tier; outcomes calibrate KV beta priors".to_string(),
             FG_TITAN,
             0,
+            false,
         ),
         (
-            "  CLI: xksm budget [--tau 0.80] [--retries N] [--d1-model PATH] <query>".to_string(),
+            "CLI: xksm budget [--tau 0.80] [--retries N] <query>".to_string(),
             FG_DIM,
             0,
+            true,
         ),
         (
-            "  Ledger Audit CLI: xksm ledger-check (verifies SHA-256 chain & 0 plaintext)".to_string(),
+            "Audit: xksm ledger-check (SHA-256 chain & 0 plaintext)".to_string(),
             FG_DIM,
             0,
+            true,
         ),
     ];
     let mut ry = y + 1;
     let ry_lim = y + top_h.saturating_sub(1);
-    for (txt, fg, attr) in &out_rows {
+    for (txt, fg, attr, fixed) in &out_rows {
         if ry >= ry_lim {
             break;
         }
-        ry += buf.put_wrapped(Rect::new(half + 2, ry, rw, ry_lim - ry), txt, Style::new(*fg, BG_PANEL, *attr));
+        if *fixed {
+            buf.put_str(half + 2, ry, rw, &trunc_ellipsis(txt, rw), Style::new(*fg, BG_PANEL, *attr));
+            ry += 1;
+        } else {
+            ry += buf.put_wrapped(Rect::new(half + 2, ry, rw, ry_lim - ry), txt, Style::new(*fg, BG_PANEL, *attr));
+        }
     }
 
     // Bottom: 5-Signal PTECA Observable Output-Stream Recurrence Monitor (fits 80x24 with zero clipping)
