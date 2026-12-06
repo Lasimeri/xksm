@@ -6,9 +6,9 @@
 │L3 Hot Q4     [░░░░░░░░░░░░]   0.0%  0.00 MiB/8.00 MiB (0 slots)                                  ││F16 Char NG   0.00 MiB F16 (base 64.00 MiB, 0.0x) DISK [N] | 0 char toks (0w)                     │
 │L3 Cold NTA   0.00 MiB non-temporal stream | stride=0 (no L3 evict)                               ││NG Buckets    [░░░░░░░░░░░░]   0.0% (0/0 bkts, d=0)                                               │
 │Host RAM Buf  [░░░░░░░░░░░░]   0.0%  0.00 MiB/256.00 MiB                                          ││N-Gram 2/3/4  0.00 MiB F16 | bi:0/0 tri:0 quad:0 (uni:0)                                          │
-│RAM Detail    rec 0.00 MiB (3/3, hit 22.9%) + F16 ng 0.00 MiB                                     ││Order Tokens  bi:0  tri:0  quad:0  (strictly F16, dynamic)                                        │
+│RAM Detail    rec 0.00 MiB (3/3, hit 57.1%) + F16 ng 0.00 MiB                                     ││Order Tokens  bi:0  tri:0  quad:0  (strictly F16, dynamic)                                        │
 │Host Memory   RSS # MiB | Host Avail # / # GiB                                                    ││Infini N->M   0.00 MiB | 0 toks / 0 docs | q:0 max_k:0 | tail 0d/0t b0@0us h0                     │
-│Disk Slabs    0.17 MiB UNLIM | F16 0.00 MiB Q4 0.00 MiB Bin 0.00 MiB                              ││Per-Tok Embed INJ:0  REC:0  | in:0  gen:0 | gate k>=3 occ<=8 dedup                                │
+│Disk Slabs    8.17 MiB UNLIM | F16 0.00 MiB Q4 0.00 MiB Bin 0.00 MiB                              ││Per-Tok Embed INJ:0  REC:0  | in:0  gen:0 | gate k>=3 occ<=8 dedup                                │
 │Core & BM25   meta 0.00 MiB text 0.00 MiB lex 0.00 MiB (12 tail) | none (P)                       ││PTECA Hits    bi:0  tri:0  quad:0  infini:0                                                       │
 │Plain-Text MD 0 files (0.00 MiB) | synced 0 | dirty 0 @pending                                    ││NG Usage      [░░░░░░░░░░░░]   0.0% enhanced (0/0)                                                │
 │Recall dedup  skips:0 | kv ok:0 brk:0 | ledger reuse:0 new:0 (0.00 MiB)                           ││Subword Hits  word:0  bg:0  OOV:0  (DB+F16 ONLY, no .md)                                          │

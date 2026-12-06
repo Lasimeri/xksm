@@ -3,9 +3,9 @@
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Store Health & Integrity ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │store fixture.xksm   session mirrors root                                                                                                                                                             │
-│engine artichoke-v1, library 0.9.0, schema 5, SIMD avx2+fma, total disk 0.17 MiB                                                                                                                      │
+│engine artichoke-v1, library 0.9.0, schema 5, SIMD avx2+fma, total disk 8.17 MiB                                                                                                                      │
 │12 active memories, 4 sessions, generation 42, threads 8/16                                                                                                                                           │
-│RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 4, misses 40                                                                                                                       │
+│RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 14, misses 30                                                                                                                      │
 │everything stays local; store permissions mode 700: private to this user                                                                                                                              │
 │integrity ##:##:##: 12 memories, 12 sources, 12 session files: MISMATCH: 0 memories, 0 sources, 1 files differ, 0 files missing in # s                                                                │
 │                                                                                                                                                                                                      │

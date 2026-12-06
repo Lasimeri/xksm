@@ -41,6 +41,7 @@ struct d1_tok {
     uint32_t mmask;
     special_tok *specials;
     uint32_t n_specials;
+    uint64_t spec_first[4]; /* 256-bit branchless first-byte bitmap for special tokens */
     char b2u[256][4];
     uint8_t b2u_len[256];
 };
@@ -255,13 +256,14 @@ int d1_tok_open(const d1_model *m, d1_tok **out)
         return -1;
     }
 
-    /* Collect special/control tokens (type == 3) sorted longest-first */
+    /* Collect special/control (type == 3) and user-defined (type == 4, e.g. <think>)
+     * tokens sorted longest-first, indexed by a 256-bit first-byte bitmap. */
     if (ttype_ptr && ttype_n == t->n_vocab) {
         uint32_t ns = 0;
         for (uint32_t j = 0; j < t->n_vocab; ++j) {
             int32_t tp;
             memcpy(&tp, ttype_ptr + (size_t)j * 4u, 4);
-            if (tp == 3 && t->vocab[j].len >= 2u)
+            if ((tp == 3 || tp == 4) && t->vocab[j].len >= 2u)
                 ++ns;
         }
         if (ns > 0) {
@@ -271,8 +273,11 @@ int d1_tok_open(const d1_model *m, d1_tok **out)
                 for (uint32_t j = 0; j < t->n_vocab; ++j) {
                     int32_t tp;
                     memcpy(&tp, ttype_ptr + (size_t)j * 4u, 4);
-                    if (tp == 3 && t->vocab[j].len >= 2u)
+                    if ((tp == 3 || tp == 4) && t->vocab[j].len >= 2u) {
+                        uint8_t fb = (uint8_t)t->vocab[j].p[0];
+                        t->spec_first[fb >> 6] |= 1ull << (fb & 63u);
                         t->specials[w++] = (special_tok){t->vocab[j].p, t->vocab[j].len, j};
+                    }
                 }
                 t->n_specials = w;
                 qsort(t->specials, w, sizeof *t->specials, cmp_spec_desc);
@@ -352,39 +357,164 @@ static size_t bpe_piece(const d1_tok *t, const char *piece, size_t plen,
     return w;
 }
 
-/* Pre-tokenize plain text (Llama3/LFM2 style chunks: optional leading space + letters,
- * 1..3 digits, punctuation/symbols, or newline/whitespace runs) and BPE-encode each chunk. */
+enum {
+    C_LET = 1u,
+    C_DIG = 2u,
+    C_NL  = 4u,
+    C_WS  = 8u,
+    C_OTH = 16u
+};
+
+/* Branchless ASCII byte class LUT + UTF-8 codepoint classifier for Llama3/LFM2 pre-tokenizer. */
+static inline uint8_t cp_class(const char *s, size_t n, size_t i, size_t *step_out)
+{
+    static const uint8_t k_ascii[128] = {
+        16,16,16,16,16,16,16,16, 16, 8, 4, 8, 8, 4,16,16,
+        16,16,16,16,16,16,16,16, 16,16,16,16,16,16,16,16,
+         8,16,16,16,16,16,16,16, 16,16,16,16,16,16,16,16,
+         2, 2, 2, 2, 2, 2, 2, 2,  2, 2,16,16,16,16,16,16,
+        16, 1, 1, 1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1, 1,
+         1, 1, 1, 1, 1, 1, 1, 1,  1, 1, 1,16,16,16,16,16,
+        16, 1, 1, 1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, 1, 1,
+         1, 1, 1, 1, 1, 1, 1, 1,  1, 1, 1,16,16,16,16,16,
+    };
+    unsigned char b = (unsigned char)s[i];
+    if (b < 0x80u) {
+        *step_out = 1u;
+        return k_ascii[b];
+    }
+    size_t sl = ((b & 0xE0u) == 0xC0u) ? 2u :
+                ((b & 0xF0u) == 0xE0u) ? 3u :
+                ((b & 0xF8u) == 0xF0u) ? 4u : 1u;
+    if (i + sl > n) sl = n - i;
+    *step_out = sl;
+    uint32_t cp = b;
+    if (sl == 2u) cp = ((uint32_t)(b & 0x1Fu) << 6) | ((uint8_t)s[i + 1u] & 0x3Fu);
+    else if (sl == 3u) cp = ((uint32_t)(b & 0x0Fu) << 12) | ((uint32_t)((uint8_t)s[i + 1u] & 0x3Fu) << 6) | ((uint8_t)s[i + 2u] & 0x3Fu);
+    else if (sl == 4u) cp = ((uint32_t)(b & 0x07u) << 18) | ((uint32_t)((uint8_t)s[i + 1u] & 0x3Fu) << 12) | ((uint32_t)((uint8_t)s[i + 2u] & 0x3Fu) << 6) | ((uint8_t)s[i + 3u] & 0x3Fu);
+    if (cp == 0x00A0u || (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u)
+        return C_WS;
+    if ((cp >= 0x200Bu && cp <= 0x27BFu) || (cp >= 0x3001u && cp <= 0x303Fu) || cp < 0x00C0u)
+        return C_OTH;
+    return C_LET;
+}
+
+/* Exact LLAMA_VOCAB_PRE_TYPE_LLAMA3 / LFM2 pre-tokenizer regex:
+ * (?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])
+ * | [^\r\n\p{L}\p{N}]?\p{L}+
+ * | \p{N}{1,3}
+ * |  ?[^\s\p{L}\p{N}]+[\r\n]*
+ * | \s*[\r\n]+
+ * | \s+(?!\S)
+ * | \s+ */
 static size_t encode_plain(const d1_tok *t, const char *s, size_t n, uint32_t *out, size_t cap)
 {
     size_t w = 0, i = 0;
     char ubuf[2048];
     while (i < n && w < cap) {
-        size_t start = i;
-        unsigned char c = (unsigned char)s[i];
-        if (c == '\r' || c == '\n') {
-            ++i;
-            while (i < n && (s[i] == '\r' || s[i] == '\n')) ++i;
-        } else if (c == ' ' || c == '\t') {
-            if (i + 1u < n && isalpha((unsigned char)s[i + 1u])) {
+        size_t start = i, st0 = 1u;
+        uint8_t c0 = cp_class(s, n, i, &st0);
+        int matched = 0;
+
+        /* 1. English contractions: 's 't 're 've 'm 'll 'd */
+        if (s[i] == '\'' && i + 1u < n) {
+            unsigned char a = (unsigned char)s[i + 1u] | 0x20u;
+            if (a == 's' || a == 't' || a == 'm' || a == 'd') {
                 i += 2u;
-                while (i < n && isalpha((unsigned char)s[i])) ++i;
-            } else if (i + 1u < n && !isspace((unsigned char)s[i + 1u]) && !isdigit((unsigned char)s[i + 1u])) {
-                i += 2u;
-                while (i < n && !isspace((unsigned char)s[i]) && !isalnum((unsigned char)s[i])) ++i;
-            } else {
-                ++i;
-                while (i < n && (s[i] == ' ' || s[i] == '\t')) ++i;
+                matched = 1;
+            } else if (i + 2u < n) {
+                unsigned char b = (unsigned char)s[i + 2u] | 0x20u;
+                if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) {
+                    i += 3u;
+                    matched = 1;
+                }
             }
-        } else if (isalpha(c)) {
-            ++i;
-            while (i < n && isalpha((unsigned char)s[i])) ++i;
-        } else if (isdigit(c)) {
-            size_t d = 0;
-            while (i < n && isdigit((unsigned char)s[i]) && d < 3u) { ++i; ++d; }
-        } else {
-            ++i;
-            while (i < n && !isspace((unsigned char)s[i]) && !isalnum((unsigned char)s[i])) ++i;
         }
+
+        /* 2. [^\r\n\p{L}\p{N}]?\p{L}+ */
+        if (!matched) {
+            if (c0 == C_LET) {
+                i += st0;
+                while (i < n) {
+                    size_t st = 1u;
+                    if (cp_class(s, n, i, &st) != C_LET) break;
+                    i += st;
+                }
+                matched = 1;
+            } else if ((c0 & (C_NL | C_LET | C_DIG)) == 0u && i + st0 < n) {
+                size_t st1 = 1u;
+                if (cp_class(s, n, i + st0, &st1) == C_LET) {
+                    i += st0 + st1;
+                    while (i < n) {
+                        size_t st = 1u;
+                        if (cp_class(s, n, i, &st) != C_LET) break;
+                        i += st;
+                    }
+                    matched = 1;
+                }
+            }
+        }
+
+        /* 3. \p{N}{1,3} */
+        if (!matched && c0 == C_DIG) {
+            size_t d = 0;
+            while (i < n && d < 3u) {
+                size_t st = 1u;
+                if (cp_class(s, n, i, &st) != C_DIG) break;
+                i += st;
+                ++d;
+            }
+            matched = 1;
+        }
+
+        /* 4.  ?[^\s\p{L}\p{N}]+[\r\n]* */
+        if (!matched) {
+            size_t p = i;
+            if (s[p] == ' ' && p + 1u < n) {
+                size_t st1 = 1u;
+                if (cp_class(s, n, p + 1u, &st1) == C_OTH)
+                    p += 1u;
+            }
+            size_t stp = 1u;
+            if (p < n && cp_class(s, n, p, &stp) == C_OTH) {
+                i = p + stp;
+                while (i < n) {
+                    size_t st = 1u;
+                    if (cp_class(s, n, i, &st) != C_OTH) break;
+                    i += st;
+                }
+                while (i < n && (s[i] == '\r' || s[i] == '\n'))
+                    ++i;
+                matched = 1;
+            }
+        }
+
+        /* 5/6/7. \s*[\r\n]+ | \s+(?!\S) | \s+ */
+        if (!matched) {
+            size_t p = i, last_nl = i, prev_ws = i;
+            while (p < n) {
+                size_t st = 1u;
+                uint8_t cp = cp_class(s, n, p, &st);
+                if (cp == C_NL) {
+                    p += st;
+                    last_nl = p;
+                } else if (cp == C_WS) {
+                    prev_ws = p;
+                    p += st;
+                } else {
+                    break;
+                }
+            }
+            if (last_nl > i) {
+                i = last_nl;
+            } else if (p > i) {
+                /* \s+(?!\S): keep final whitespace char for next token if non-ws follows */
+                i = (p < n && prev_ws > i) ? prev_ws : p;
+            } else {
+                i += st0;
+            }
+        }
+
         size_t clen = i - start;
         if (clen > 512u) clen = 512u;
         size_t ulen = 0;
@@ -406,11 +536,12 @@ int d1_tok_encode(const d1_tok *t, const char *text, size_t len, int parse_speci
     size_t w = 0, pos = 0;
     while (pos < len && w < cap) {
         if (parse_special && t->n_specials > 0) {
-            /* Scan forward to the next special token occurrence */
+            /* Scan forward using 256-bit branchless first-byte bitmap */
             size_t best_pos = len;
             uint32_t best_idx = UINT32_MAX;
             for (size_t i = pos; i < len && best_idx == UINT32_MAX; ++i) {
-                if (text[i] != '<')
+                uint8_t fb = (uint8_t)text[i];
+                if (((t->spec_first[fb >> 6] >> (fb & 63u)) & 1ull) == 0ull)
                     continue;
                 for (uint32_t s = 0; s < t->n_specials; ++s) {
                     if (i + t->specials[s].len <= len &&
@@ -448,8 +579,8 @@ int d1_decide_noul(const d1_model *m, const d1_tok *t, const char *state, const 
     if (!prompt)
         return -1;
     int pn = snprintf(prompt, bufsz,
-                      "<|startoftext|><|im_start|>user\nSTATE:\n%s\n\nQUESTION:\n%s\n"
-                      "Answer with yes or no.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+                      "<|startoftext|><|im_start|>user\n%s\n\n\nQUESTION:\n%s"
+                      "\n\nReply with yes or no only.<|im_end|>\n<|im_start|>assistant\n<think></think>",
                       state, instructions);
     if (pn <= 0 || (size_t)pn >= bufsz) { free(prompt); return -1; }
 
@@ -500,17 +631,19 @@ int d1_decide_choice(const d1_model *m, const d1_tok *t, const char *state, cons
     if (!prompt)
         return -1;
     size_t off = (size_t)snprintf(prompt, bufsz,
-                                  "<|startoftext|><|im_start|>user\nSTATE:\n%s\n\nQUESTION:\n%s\nOPTIONS:\n",
+                                  "<|startoftext|><|im_start|>user\n%s\n\n\nQUESTION:\n%s\n\nOptions:\n",
                                   state, instructions);
     uint32_t lids[26];
     for (size_t i = 0; i < n_opts; ++i) {
         char letter[2] = {(char)('A' + i), '\0'};
         lids[i] = d1_tok_id(t, letter, 1u);
         if (lids[i] == UINT32_MAX) { free(prompt); return -1; }
-        off += (size_t)snprintf(prompt + off, bufsz - off, "%s: %s (%s)\n",
-                                letter, keys[i], (descs && descs[i]) ? descs[i] : keys[i]);
+        off += (size_t)snprintf(prompt + off, bufsz - off, "%s %s%s",
+                                letter, (descs && descs[i]) ? descs[i] : keys[i],
+                                (i + 1u < n_opts) ? "\n" : "");
     }
-    off += (size_t)snprintf(prompt + off, bufsz - off, "<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    off += (size_t)snprintf(prompt + off, bufsz - off,
+                            "\n\nReply with the option code only.<|im_end|>\n<|im_start|>assistant\n<think></think>");
 
     uint32_t *toks = malloc(8192u * sizeof *toks);
     if (!toks) { free(prompt); return -1; }

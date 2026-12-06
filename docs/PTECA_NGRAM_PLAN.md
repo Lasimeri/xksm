@@ -75,64 +75,64 @@ S'_i(d) = S_i(d) * F(d) * C(d)
 ## 3. Extremely Detailed Phased To-Do List
 
 ### Phase A: Audit & Fix ALL Conflicting Keybinds in `xksm-tui`
-- [ ] **A1.** Audit every global keybind (`key()` lines 4013-4052) against every tab-local handler (`sessions_key`, `recall_key`, `memories_key`, `engine_key`, `hooks_key`, `store_key`, `backup_key`, `harnesses_key`, `config_key`).
-- [ ] **A2.** Fix **Conflict 1**: Guard global `Key::Char('R')` with `if !matches!(a.tab, Tab::Engine | Tab::Backup)` so Tab 4 `R` (`login-build --force-rebuild`) and Tab 6 `R` (`Restore`) are NEVER swallowed by global reload.
-- [ ] **A3.** Fix **Conflict 2**: Unify Tab 6 Page 1 & Page 2 keybinds so `m` = Merge and `M` = `sync-md` consistently on BOTH pages; ensure `r` = Restore and `G` = GitHub Restore have zero ambiguity.
-- [ ] **A4.** Fix **Conflict 3**: Update `HELP` overlay and every tab's footer hint bar to accurately show non-conflicting keybinds (incl. `F5` / `r` reload, Tab 4 `Q` vs `q`, Tab 6 `Left`/`Right`/`Space` page toggle, Tab 9 `h` filter).
-- [ ] **A5.** Add Rust unit test `no_global_vs_tab_keybind_conflicts` in `tui/src/main.rs` asserting mathematically that no global key handler shadows any tab-local keybind without an explicit tab exclusion guard.
+- [x] **A1.** Audit every global keybind (`key()` lines 4013-4052) against every tab-local handler (`sessions_key`, `recall_key`, `memories_key`, `engine_key`, `hooks_key`, `store_key`, `backup_key`, `harnesses_key`, `config_key`).
+- [x] **A2.** Fix **Conflict 1**: Guard global `Key::Char('R')` with `if !matches!(a.tab, Tab::Engine | Tab::Backup)` so Tab 4 `R` (`login-build --force-rebuild`) and Tab 6 `R` (`Restore`) are NEVER swallowed by global reload.
+- [x] **A3.** Fix **Conflict 2**: Unify Tab 6 Page 1 & Page 2 keybinds so `m` = Merge and `M` = `sync-md` consistently on BOTH pages; ensure `r` = Restore and `G` = GitHub Restore have zero ambiguity.
+- [x] **A4.** Fix **Conflict 3**: Update `HELP` overlay and every tab's footer hint bar to accurately show non-conflicting keybinds (incl. `F5` / `r` reload, Tab 4 `Q` vs `q`, Tab 6 `Left`/`Right`/`Space` page toggle, Tab 9 `h` filter).
+- [x] **A5.** Add Rust unit test `no_global_vs_tab_keybind_conflicts` in `tui/src/main.rs` asserting mathematically that no global key handler shadows any tab-local keybind without an explicit tab exclusion guard.
 
 ### Phase B: Multi-Order Bi / Tri / Quad F16 N-Gram Embeddings (`mgrams.f16`) & Dynamic Infini-Gram Index (`infini.idx`)
-- [ ] **B1.** Define binary headers `art_mgram_hdr` (`ARTMGR01`, `_Static_assert == 128`) and `art_infini_hdr` (`ARTINF01`, `_Static_assert == 128`) in `src/artichoke/artichoke_internal.h`.
-- [ ] **B2.** Implement dynamic multi-order word n-gram extraction & F16 persistence (`art_mgrams_write`, `art_mgrams_lookup`, `art_mgrams_embed`) supporting **Order 2 (Bigrams)**, **Order 3 (Trigrams)**, and **Order 4 (Quadgrams)** in `src/artichoke/artichoke_store.c` and `src/semantic/semantic.c`:
+- [x] **B1.** Define binary headers `art_mgram_hdr` (`ARTMGR01`, `_Static_assert == 128`) and `art_infini_hdr` (`ARTINF01`, `_Static_assert == 128`) in `src/artichoke/artichoke_internal.h`.
+- [x] **B2.** Implement dynamic multi-order word n-gram extraction & F16 persistence (`art_mgrams_write`, `art_mgrams_lookup`, `art_mgrams_embed`) supporting **Order 2 (Bigrams)**, **Order 3 (Trigrams)**, and **Order 4 (Quadgrams)** in `src/artichoke/artichoke_store.c` and `src/semantic/semantic.c`:
   - Dynamic capacity scaling with corpus size (no fixed ceiling),
   - F16 embeddings stored strictly in IEEE-754 F16 (never Q4),
   - Per-order counts (`bigram_count`, `trigram_count`, `quadgram_count`) and token totals (`bigram_tokens`, `trigram_tokens`, `quadgram_tokens`) persisted in `art_mgram_hdr`.
-- [ ] **B3.** Implement compact dynamic **Infini-gram Suffix Index (`infini.idx`)** in `src/artichoke/artichoke_infini.c` (wired into `CMakeLists.txt` & `art_db`):
-  - Indexes the entire active tokenized corpus into `uint32_t tok[N]`, `uint64_t doc_starts[M+1]` + `int64_t doc_ids[M]`, and `uint32_t sa[N]` sorted lexicographically up to `32` tokens deep,
+- [x] **B3.** Implement compact dynamic **Infini-gram Suffix Index (`infini.idx`)** in `src/artichoke/artichoke_infini.c` (wired into `CMakeLists.txt` & `art_db`, upgraded to linear-time unbounded SA-IS v2):
+  - Indexes the entire active tokenized corpus into `uint32_t tok[N]`, `uint64_t doc_starts[M+1]` + `int64_t doc_ids[M]`, and `uint32_t sa[N]` sorted lexicographically unbounded (`max_match_cap = 0`),
   - Supports `art_infini_match(db, const uint32_t *toks, size_t ntoks, size_t pos, art_infini_hit *out)`: finds the **longest matching dynamic `k_i`-gram suffix** ending at position `pos` (bidirectional/forward lookahead optional), returning `matched_len`, `occurrences`, and up to `K` distinct `mem_id`s in `O(k_i log N)`,
   - Zero-copy `mmap` read-only on query, atomic write + reload on build, dynamic growth with corpus size.
-- [ ] **B4.** Upgrade `sem_embed_text()` (warm, cold, and expanded paths in `src/semantic/semantic.c`) to perform **real Over-Tokenized multi-order F16 embedding fusion**:
+- [x] **B4.** Upgrade `sem_embed_text()` (warm, cold, and expanded paths in `src/semantic/semantic.c`) to perform **real Over-Tokenized multi-order F16 embedding fusion**:
   `x_i = E_1(t_i) + 0.15*E_sub(t_i) + 0.45*E_2(B_i) + 0.60*E_3(T_i) + 0.75*E_4(Q_i)`
   recording exact per-token embedded/recalled multi-order counters atomically in `telemetry.bin`.
 
 ### Phase C: Structured N-Gram Recall Engine & MCP `recall` Tool Integration
-- [ ] **C1.** Implement public C API `xksm_ngram_recall()` in `include/xksm.h` + `src/retrieval/ngram_recall.c`:
+- [x] **C1.** Implement public C API `xksm_ngram_recall()` in `include/xksm.h` + `src/retrieval/ngram_recall.c`:
   - Supports selectable structured recall modes:
     - `XKSM_NGRAM_MODE_BT` (**Bigrams + Trigrams ONLY**: intentional structured lookup over $B_i$ and $T_i$ with normalized weights `w_2 = 0.375, w_3 = 0.625`, pure DB + F16 n-grams),
     - `XKSM_NGRAM_MODE_FULL` (**Full PTECA Multi-Order**: Bi + Tri + Quad + Dynamic Infini-gram with normalized fusion `S'_i(d) = (w_2 R_2 + w_3 R_3 + w_4 R_4 + w_inf R_inf) * F(d) * C(d)` using `0.15 / 0.25 / 0.30 / 0.30` weights, bidirectional context, and recency/compatibility weighting).
   - Returns per-hit structured metadata: `mem_id`, fused `score`, `bi_hits`, `tri_hits`, `quad_hits`, `infini_hits`, `infini_max_len`, `infini_occ`, `per_tok_embeds_matched`, and clean excerpt.
-- [ ] **C2.** Upgrade MCP `recall` tool (`cli/harness.c` `xksm_cli_mcp`) to accept optional `mode` parameter (`"hybrid"` default | `"ngram_bt"` bigrams+trigrams only | `"ngram_full"` bi+tri+quad+infinigram structured recall) AND expose a dedicated CLI subcommand `xksm ngram-recall [--mode bt|full] [--harness H] [--limit K] <query>`.
-- [ ] **C3.** Update MCP `recall` tool JSON schema (`tools/list` in `cli/harness.c`) so every LLM harness (`agy`, `claude-code`, `omp`, `codex`, `cursor`) discovers `mode: "hybrid" | "ngram_bt" | "ngram_full"` natively.
+- [x] **C2.** Upgrade MCP `recall` tool (`cli/harness.c` `xksm_cli_mcp`) to accept optional `mode` parameter (`"hybrid"` default | `"ngram_bt"` bigrams+trigrams only | `"ngram_full"` bi+tri+quad+infinigram structured recall) AND expose a dedicated CLI subcommand `xksm ngram-recall [--mode bt|full] [--harness H] [--limit K] <query>`.
+- [x] **C3.** Update MCP `recall` tool JSON schema (`tools/list` in `cli/harness.c`) so every LLM harness (`agy`, `claude-code`, `omp`, `codex`, `cursor`) discovers `mode: "hybrid" | "ngram_bt" | "ngram_full"` natively.
 
 ### Phase D: Real-Time Per-Token Ingest & Generation-Stage Context Enhancement Across Harnesses
-- [ ] **D1.** Upgrade `turn_context_eval()` in `cli/harness.c` to run **PTECA Per-Token Multi-Order Contextual Fusion** alongside hybrid BM25 + Q4->F16 vector recall:
+- [x] **D1.** Upgrade `turn_context_eval()` in `cli/harness.c` to run **PTECA Per-Token Multi-Order Contextual Fusion** alongside hybrid BM25 + Q4->F16 vector recall:
   - Tokenizes the turn (prompt + recent context + tool input/output), executes per-token `(B_i, T_i, Q_i, I_i)` lookup against `mgrams.f16` + `ngrams.f16` + `infini.idx`,
   - Boosts/merges high-specificity tri/quad/infini-gram memory hits via RRF + `S'_i(d)` before final MMR dedup & dynamic budget selection,
   - Actively counts & records **injected per-token embeddings** and **recalled per-token embeddings** into `telemetry.bin`.
-- [ ] **D2.** Wire **Generation-Stage Per-Token Enhancement** (`PostGen` / `turn_end` / `message_end` / `PostToolUse`):
+- [x] **D2.** Wire **Generation-Stage Per-Token Enhancement** (`PostGen` / `turn_end` / `message_end` / `PostToolUse`):
   - Add `PostGen` event handling in `cli/harness.c`: when the harness streams/finishes generated assistant or reasoning tokens, `xksm hook` runs per-token multi-order n-gram extraction on the generated tokens, records `pteca_tokens_generated` + `pteca_per_tok_embeds_injected` + `pteca_per_tok_embeds_recalled`, folds the generated turn into Artichoke's live vectors/Q4/Bin immediately, and caches high-signal forward-looking context keys (FLARE/DRAGIN style) for the immediately following pre-reasoning/pre-tool/output invocation!
-- [ ] **D3.** Upgrade `integrations/omp/xks-memory.ts` (and stamp to all 4 `~/.omp` profiles) to wire:
+- [x] **D3.** Upgrade `integrations/omp/xks-memory.ts` (and stamp to all 4 `~/.omp` profiles) to wire:
   - `before_agent_start` (Ingest / Prefill per-token recall),
   - `tool_call` (`PreToolUse`, `4000 ms` non-blocking guard),
   - `tool_result` (`PostToolUse`, including errors),
   - `context` (`PreTurn` before every model call with full bidirectional recent message context),
   - `message_end` / `turn_end` (Generation-stage per-token indexing + forward-looking context refresh across reasoning & primary output tokens!).
 
-### Phase E: Per-Token Embedding & Multi-Order Telemetry (`telemetry.bin` v3 + `xksm-tui` Tab 4 & Tab 9)
-- [ ] **E1.** Expand `art_telem_hdr` (still exact `4096 B`, `_Static_assert == 4096`, seamless in-place v2 -> v3 upgrade preserving all counters) and `xksm_telemetry` with:
+### Phase E: Per-Token Embedding & Multi-Order Telemetry (`telemetry.bin` v3/v4 + `xksm-tui` Tab 4 & Tab 9)
+- [x] **E1.** Expand `art_telem_hdr` (still exact `4096 B`, `_Static_assert == 4096`, seamless in-place v2 -> v3 -> v4 upgrade preserving all counters) and `xksm_telemetry` with:
   - `mgram_bigrams`, `mgram_trigrams`, `mgram_quadgrams`, `mgram_bytes`
   - `trigram_tokens_total`, `quadgram_tokens_total`
   - `infini_tokens_indexed`, `infini_bytes`, `infini_queries_total`, `infini_max_match_len`
   - `pteca_tokens_ingested`, `pteca_tokens_generated`
   - `pteca_per_tok_embeds_injected`, `pteca_per_tok_embeds_recalled`
   - `pteca_bi_hits`, `pteca_tri_hits`, `pteca_quad_hits`, `pteca_infini_hits`
-- [ ] **E2.** Display ALL per-token multi-order n-gram & PTECA telemetry cleanly in `xksm-tui` Tab 4 (`4 Engine`, zero clipped lines, zero `#[allow(dead_code)]`, zero Clippy warnings) and show per-hook per-token bi/tri/quad/infini hits in Tab 9 (`9 Hooks`).
+- [x] **E2.** Display ALL per-token multi-order n-gram & PTECA telemetry cleanly in `xksm-tui` Tab 4 (`4 Engine`, zero clipped lines, zero `#[allow(dead_code)]`, zero Clippy warnings) and show per-hook per-token bi/tri/quad/infini hits in Tab 9 (`9 Inspect`).
 
 ### Phase F: Comprehensive Automated Testing, Live Store Rebuild & Full Verification
-- [ ] **F1.** Add `tests/test_pteca.c` (wired into `CMakeLists.txt` + ASan+UBSan + TSan) proving:
+- [x] **F1.** Add `tests/test_pteca.c` (wired into `CMakeLists.txt` + ASan+UBSan + TSan) proving:
   - Bi-, Tri-, Quad-, and Dynamic Infini-gram training, dynamic growth, and exact variable-length `k_i >= 5` matching,
   - Structured MCP `recall` tool `mode: "ngram_bt"` (bigrams + trigrams only) AND `mode: "ngram_full"` (bi + tri + quad + infini-gram),
   - Per-token ingest & generation-stage `PostGen` enhancement and exact `pteca_per_tok_embeds_injected` / `pteca_per_tok_embeds_recalled` telemetry counters,
   - Strict DB + F16 n-gram context sourcing (never reading `.md` files).
-- [ ] **F2.** Verify `tui_unit` (incl. `no_global_vs_tab_keybind_conflicts`), regenerate & pass `53/53` TUI goldens + `10/10` regressions, pass Release CTest (`29/29`), ASan+UBSan, TSan, Clippy `--all-targets -- -D warnings`.
-- [ ] **F3.** Install live (`tools/install.sh --no-test`), rebuild `~/XKS-memories/.index/agents.art` (`xksm semantic && xksm lex-rebuild`) to generate live `mgrams.f16` (bi/tri/quad F16) + `infini.idx` (dynamic infini-gram suffix array) + `128 MiB` dynamic `ngrams.f16`, benchmark live latency & recall, verify `xksm doctor` (`0 failed, 0 warnings`), `ZERO_DEAD_CODE_ALLOW=PASS`, `ZERO_ARM_AUDIT=PASS`, `ZERO_AES_REPO_AUDIT=PASS`, and update all project docs.
+- [x] **F2.** Verify `tui_unit` (incl. `no_global_vs_tab_keybind_conflicts`), regenerate & pass TUI goldens (`57/57`) + regressions (`11/11`), pass Release CTest (`33/33`), ASan+UBSan, TSan, Clippy `--all-targets -- -D warnings`.
+- [x] **F3.** Install live (`tools/install.sh`), rebuild `~/XKS-memories/.index/agents.art` to generate live `mgrams.f16` + unbounded SA-IS `infini.idx` v2 + dynamic `ngrams.f16`, benchmark live latency & recall, verify `xksm doctor` (`0 failed, 0 warnings`), `ZERO_DEAD_CODE_ALLOW=PASS`, `ZERO_ARM_AUDIT=PASS`, `ZERO_AES_REPO_AUDIT=PASS`, and update all project docs.

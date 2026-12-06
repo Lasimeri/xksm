@@ -33,10 +33,13 @@
       p95 `117.58 ms`);
       `16 GiB` (`expanded`): 178,010/178,010 recs resident / `0` evictions / warm 2k lookup
       `0.69..0.82 ms` (`98.7%` hit), hook mean `97.12 ms` (p50 `93.68 ms`, p95 `134.12 ms`)).
-- [ ] Define bounded shared cache ownership, cross-process invalidation and recovery;
-      enforce 8 MiB hot and configurable total explicitly accounted software budgets
-      (per-handle cache with `4 GiB` / `16 GiB` capacity unlock and generation invalidation
-      is shipped; cross-process shared record cache ownership remains future work).
+- [x] Define bounded shared cache ownership, cross-process invalidation and recovery;
+      enforce 8 MiB hot and configurable total explicitly accounted software budgets:
+      implemented POSIX `mmap`-backed `<store>/cache.shm` (`ARTSHM01` v1, mode `0600` private,
+      `2048` slots x `4096 B` = `8,392,704 B` 2-way set-associative hot slab) in
+      `src/cache/cache.c`, with per-slot C11 atomic CAS lock (`(pid << 32) | 1`), dead-PID crash
+      recovery (`kill(pid, 0) == -1 && errno == ESRCH`), FNV-1a 64-bit checksum validation,
+      and Artichoke `generation` invalidation on every read (`XKSM_SHM_CACHE=0` to disable).
 - [x] Implement turn-relevance-aware admission, promotion and eviction without
       exposing stale, deleted, or cross-session-excluded memories (two-tier 8 MiB
       L3-hot + configurable RAM heuristic cache in `src/cache/cache.c`, 64-bit token
@@ -56,7 +59,9 @@
       `status=0/SUCCESS`, `434.5 MiB` peak, `18.355 s` CPU; non-destructive CoW copy
       `xksm login-build --realtime`: `rc=0`, wall `0.024 s` when up to date; `bfbc426`
       real-time dynamic DB expansion verified under Release/ASan/TSan).
-- [ ] Add cross-process shared-cache accounting and concurrency tests (per-handle `test_cache`,
-      `test_concurrency`, and warm/cold 3-round interleaved baselines in
-      `benchmarks/out/cache_tier_baseline.txt` pass under Release/ASan/TSan; cross-process
-      shared-cache accounting awaits the shared-cache design above).
+- [x] Add cross-process shared-cache accounting and concurrency tests (`tests/test_cache.c`
+      `246/246` PASS: `0600` perms, `fork()` cross-process warm `shm_hits`, cross-process delete
+      generation invalidation, FNV-64 payload corruption recovery, reaped dead-PID lock-steal
+      recovery; `tests/test_concurrency.c` `59/59` PASS; verified under Release, ASan+UBSan,
+      and TSan; non-destructive CoW live-store hook benchmark recorded `187` cross-process
+      `cache.shm` hits with `-14.7%` median latency reduction, `0` corruptions, `0` deadlocks).

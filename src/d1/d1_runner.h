@@ -103,6 +103,20 @@ void d1_bf16_gemm_avx2(const uint16_t *W, const float *X, float *Y,
 void d1_bf16_gemm_avx2_strided(const uint16_t *W, const float *X, float *Y,
                                size_t rows, size_t cols, size_t n_tok, size_t y_stride);
 
+/* BLIS-style 6x16 outer-product packed AVX2+FMA3 BF16 GEMM (ZERO F16C):
+ * X_pack layout: for each k0 = kb * 128 (klen = min(128, cols - k0)),
+ *   n_tg = (n_tok + 5) / 6 contiguous [klen x 6] blocks at offset k0 * n_tg * 6.
+ * Eliminates 4 KiB L1d set aliasing and reduces DRAM W traffic to 1.0x. */
+#define D1_GEMM_KC 256u
+#define D1_GEMM_MR 6u
+void d1_pack_x_slice(const float *X, float *X_pack, size_t cols, size_t n_tok,
+                     size_t tg_begin, size_t tg_end);
+void d1_bf16_gemm_avx2_packed(const uint16_t *W, const float *X_pack, float *Y,
+                              size_t rows, size_t cols, size_t n_tok, size_t y_stride);
+
+/* Branchless AVX2+FMA3 masked softmax (replaces -FLT_MAX with 0, multiplies by extra_scale). */
+void d1_softmax_masked_f32(float *scores, size_t n, float smax, float extra_scale);
+
 /* RMSNorm: out[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i] */
 void d1_rmsnorm_f32(const float *x, const float *w, float *out, size_t n, float eps);
 

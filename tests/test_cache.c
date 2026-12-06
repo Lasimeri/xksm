@@ -5,8 +5,12 @@
 #include "test.h"
 #include "internal.h"
 
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static void remove_db(const char *p)
 {
@@ -264,6 +268,117 @@ int main(int argc, char **argv)
         CHECK(exp_ci.byte_limit == (4096ull << 20));
         CHECK((int64_t)exp_ci.capacity == exp_ci.records);
         xksm_cache_set_byte_limit(x, XKSM_CACHE_BYTES_DEFAULT);
+    }
+
+    /* Phase 3: Cross-process POSIX mmap shared record cache slab (cache.shm) */
+    {
+        xksm_shm_cache_info sh0;
+        xksm__cache_shm_stats(x, &sh0);
+        CHECK(sh0.attached == 1);
+        CHECK(sh0.slots == 2048u && sh0.slot_bytes == 4096u);
+        CHECK(sh0.total_bytes == 4096ull + 2048ull * 4096ull);
+
+        /* Verify private 0600 permissions on <store>/cache.shm */
+        char spath[4200];
+        snprintf(spath, sizeof spath, "%s/cache.shm", path);
+        struct stat st;
+        CHECK(stat(spath, &st) == 0 && (st.st_mode & 0777) == 0600);
+
+        /* Populate hot record in parent, then verify warm shm_hit in a forked child process */
+        xksm_id shm_id = 0;
+        xksm_memory_in smi = {0};
+        smi.category = XKSM_CAT_EPISODIC;
+        smi.text = "cross process shared cache slab payload 0xCAFE";
+        smi.text_len = strlen(smi.text);
+        CHECK(xksm_memory_add(x, &smi, &shm_id) == XKSM_OK);
+        CHECK(xksm_memory_get(x, shm_id, &m) == XKSM_OK);
+        xksm_memory_free(&m);
+
+        xksm_shm_cache_info sh_pre;
+        xksm__cache_shm_stats(x, &sh_pre);
+        pid_t cp = fork();
+        CHECK(cp >= 0);
+        if (cp == 0) {
+            xksm *cx = NULL;
+            int ok = 0;
+            if (xksm_open(path, &cx) == XKSM_OK) {
+                xksm_memory cm;
+                if (xksm_memory_get(cx, shm_id, &cm) == XKSM_OK) {
+                    ok = (strcmp(cm.text, smi.text) == 0);
+                    xksm_memory_free(&cm);
+                }
+                xksm_close(cx);
+            }
+            _exit(ok ? 0 : 1);
+        }
+        int wst = 0;
+        CHECK(waitpid(cp, &wst, 0) == cp && WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+        xksm_shm_cache_info sh_post;
+        xksm__cache_shm_stats(x, &sh_post);
+        CHECK(sh_post.hits > sh_pre.hits);
+
+        /* Corrupt payload bytes directly in cache.shm: reader must detect FNV mismatch,
+         * increment corrupt_recoveries, and still return true text from Artichoke. */
+        uint32_t set = (uint32_t)(((uint64_t)shm_id * 0x9E3779B97F4A7C15ull) >> 54) & 1023u;
+        int sfd = open(spath, O_RDWR);
+        CHECK(sfd >= 0);
+        for (uint32_t w = 0; w < 2u; ++w) {
+            off_t off = (off_t)(4096ull + ((uint64_t)(set * 2u + w) * 4096ull));
+            int64_t sid = 0;
+            if (pread(sfd, &sid, sizeof sid, off + 8) == (ssize_t)sizeof sid && sid == shm_id) {
+                char bang = '!';
+                CHECK(pwrite(sfd, &bang, 1, off + 200 + 8) == 1);
+            }
+        }
+        xksm_shm_cache_info sh_pre_cor;
+        xksm__cache_shm_stats(x, &sh_pre_cor);
+        xksm *rx = NULL;
+        CHECK(xksm_open(path, &rx) == XKSM_OK);
+        CHECK(xksm_memory_get(rx, shm_id, &m) == XKSM_OK);
+        CHECK(strcmp(m.text, smi.text) == 0);
+        xksm_memory_free(&m);
+        xksm_shm_cache_info sh_post_cor;
+        xksm__cache_shm_stats(rx, &sh_post_cor);
+        CHECK(sh_post_cor.corrupt_recoveries > sh_pre_cor.corrupt_recoveries);
+        xksm_close(rx);
+
+        /* Simulate a dead-PID lock holder using a reaped child PID: reader must steal lock
+         * atomically, increment dead_lock_recoveries, and return true text without stalling. */
+        pid_t dead = fork();
+        CHECK(dead >= 0);
+        if (dead == 0)
+            _exit(0);
+        CHECK(waitpid(dead, &wst, 0) == dead);
+        uint64_t dead_lock = ((uint64_t)(uint32_t)dead << 32) | 1ull;
+        for (uint32_t w = 0; w < 2u; ++w) {
+            off_t off = (off_t)(4096ull + ((uint64_t)(set * 2u + w) * 4096ull));
+            int64_t sid = 0;
+            if (pread(sfd, &sid, sizeof sid, off + 8) == (ssize_t)sizeof sid && sid == shm_id) {
+                CHECK(pwrite(sfd, &dead_lock, sizeof dead_lock, off) == (ssize_t)sizeof dead_lock);
+            }
+        }
+        close(sfd);
+        xksm_shm_cache_info sh_pre_dead;
+        xksm__cache_shm_stats(x, &sh_pre_dead);
+        CHECK(xksm_open(path, &rx) == XKSM_OK);
+        CHECK(xksm_memory_get(rx, shm_id, &m) == XKSM_OK);
+        CHECK(strcmp(m.text, smi.text) == 0);
+        xksm_memory_free(&m);
+        xksm_shm_cache_info sh_post_dead;
+        xksm__cache_shm_stats(rx, &sh_post_dead);
+        CHECK(sh_post_dead.dead_lock_recoveries > sh_pre_dead.dead_lock_recoveries);
+        xksm_close(rx);
+
+        /* Cross-process delete invalidation */
+        CHECK(xksm_memory_delete(x, shm_id) == XKSM_OK);
+        CHECK(xksm_open(path, &rx) == XKSM_OK);
+        CHECK(xksm_memory_get(rx, shm_id, &m) == XKSM_ENOTFOUND);
+        xksm_close(rx);
+        printf("shm_cache: hits=%llu misses=%llu puts=%llu stale=%llu corrupt_rec=%llu dead_rec=%llu\n",
+               (unsigned long long)sh_post_dead.hits, (unsigned long long)sh_post_dead.misses,
+               (unsigned long long)sh_post_dead.puts, (unsigned long long)sh_post_dead.stale_evictions,
+               (unsigned long long)sh_post_dead.corrupt_recoveries,
+               (unsigned long long)sh_post_dead.dead_lock_recoveries);
     }
 
     xksm_close(x);

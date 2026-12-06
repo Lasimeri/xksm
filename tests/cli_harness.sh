@@ -590,5 +590,32 @@ check "xksm stream --recurrence emits recurrence_summary line" 1 "$(printf '%s\n
 lc_out=$("$X" ledger-check)
 check "xksm ledger-check exits 0 cleanly" 0 $?
 
+# Live-hook closed-loop optimizer telemetry: UserPromptSubmit (compress+budget), PostToolUse (obs mask), Stop (prefetch+recurrence)
+OPT_S="$D/opt_live.art"
+OPT_H="$D/opt_live_home"
+mkdir -p "$OPT_H"
+XKSM_STORE="$OPT_S" XKSM_HOME="$OPT_H" "$X" init "$OPT_S" > /dev/null
+printf 'zephyr_opt_anchor_99 redundant filler prose repeating background explanation redundant filler prose repeating background explanation redundant filler prose repeating background explanation redundant filler prose repeating background explanation redundant filler prose repeating background explanation redundant filler prose repeating background explanation redundant filler prose repeating background explanation CRITICAL do NOT drop port 4096 in src/engine.c:184 redundant filler prose repeating background explanation' |
+    XKSM_STORE="$OPT_S" XKSM_HOME="$OPT_H" "$X" turn --harness claude-code --session opt-prev --role assistant --cwd /tmp/opt > /dev/null
+XKSM_STORE="$OPT_S" XKSM_HOME="$OPT_H" "$X" login-build --realtime --no-warm > /dev/null
+printf '{"session_id":"opt-live-1","cwd":"/tmp/opt","hook_event_name":"UserPromptSubmit","prompt":"inspect zephyr_opt_anchor_99 port 4096 src/engine.c:184"}' |
+    XKSM_STORE="$OPT_S" XKSM_HOME="$OPT_H" "$X" hook > /dev/null
+NOISY_LOG="compiling target_a\ncompiling target_b\ncompiling target_c\ncompiling target_d\ncompiling target_e\ncompiling target_f\ncompiling target_g\ncompiling target_h\ncompiling target_i\ncompiling target_j\ncompiling target_k\ncompiling target_l\ncompiling target_m\ncompiling target_n\ncompiling target_o\ncompiling target_p\ncompiling target_q\ncompiling target_r\ncompiling target_s\ncompiling target_t\ncompiling target_u\ncompiling target_v\ncompiling target_w\ncompiling target_x\nsrc/engine.c:184: error: undefined reference to art_init\nwarning: unused var\nninja: build stopped: subcommand failed.\n"
+printf '{"session_id":"opt-live-1","cwd":"/tmp/opt","hook_event_name":"PostToolUse","tool_name":"Bash","tool_response":"%s"}' "$NOISY_LOG" |
+    XKSM_STORE="$OPT_S" XKSM_HOME="$OPT_H" "$X" hook > /dev/null
+printf '{"session_id":"opt-live-1","cwd":"/tmp/opt","hook_event_name":"Stop","last_assistant_message":"zephyr_opt_anchor_99 inspect src/engine.c line 184 linker order wrong building libxksm static archive zephyr_opt_anchor_99 inspect src/engine.c line 184 linker order wrong building libxksm static archive zephyr_opt_anchor_99 inspect src/engine.c line 184 linker order wrong building libxksm static archive"}' |
+    XKSM_STORE="$OPT_S" XKSM_HOME="$OPT_H" "$X" hook > /dev/null
+opt_vals=$(od -An -tu8 -j 912 -N 168 "$OPT_S/telemetry.bin" | tr -s ' \n' ' ')
+opt_cmp=$(printf '%s' "$opt_vals" | awk '{print $1}')
+opt_obs=$(printf '%s' "$opt_vals" | awk '{print $5}')
+opt_pref=$(printf '%s' "$opt_vals" | awk '{print $8}')
+opt_bud=$(printf '%s' "$opt_vals" | awk '{print $11 + $12 + $13}')
+opt_rec=$(printf '%s' "$opt_vals" | awk '{print $15 + $16 + $17 + $18}')
+check "live hook auto-compresses verbose verbal recall (opt_compress_calls>=1)" 1 "$([ "${opt_cmp:-0}" -ge 1 ] && echo 1 || echo 0)"
+check "live PostToolUse auto-masks noisy tool output (opt_obs_calls>=1)" 1 "$([ "${opt_obs:-0}" -ge 1 ] && echo 1 || echo 0)"
+check "live Stop stages predictive prefetch (opt_prefetch_staged>=1)" 1 "$([ "${opt_pref:-0}" -ge 1 ] && echo 1 || echo 0)"
+check "live hook classifies reasoning budget B*(q) (opt_budget>=1)" 1 "$([ "${opt_bud:-0}" -ge 1 ] && echo 1 || echo 0)"
+check "live Stop runs 5-signal PTECA recurrence (opt_rec>=1)" 1 "$([ "${opt_rec:-0}" -ge 1 ] && echo 1 || echo 0)"
+
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

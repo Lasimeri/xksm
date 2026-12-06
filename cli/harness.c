@@ -21,6 +21,7 @@
 #include "../src/core/crypto.h"
 #include "../src/core/internal.h"
 #include "../src/core/sha256.h"
+#include "../src/d1/d1_runner.h"
 #include "../src/ingest/structured.h"
 #include "../src/semantic/port.h"
 
@@ -1218,10 +1219,13 @@ static void sanitize_excerpt(const char *src, size_t len, buf *dst)
     }
 }
 
-static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
-                              size_t k, size_t per_hit, size_t total_cap, int show_harness,
-                              xksm_id *shown_ids, buf *out)
+static size_t format_hits_ids_opt(xksm *x, const xksm_id *ids, size_t n,
+                                  const char *exclude_session, size_t k, size_t per_hit,
+                                  size_t total_cap, int show_harness, const char *opt_query,
+                                  xksm_id *shown_ids, buf *out)
 {
+    int do_compress = opt_query && *opt_query && env_size("XKSM_OPT_COMPRESS", 1) != 0;
+    size_t compress_min = env_size("XKSM_OPT_COMPRESS_MIN", 420);
     size_t shown = 0;
     for (size_t i = 0; i < n && shown < k; ++i) {
         xksm_memory m;
@@ -1255,6 +1259,16 @@ static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char 
             continue;
         }
         int is_code = body_has_code(m.ns, body, bl);
+        xksm_compress_result cr = {0};
+        if (do_compress && !is_code && bl >= compress_min) {
+            xksm_compress_opts co = {0};
+            co.target_ratio = 0.65;
+            if (xksm_compress_context(x, opt_query, body, bl, &co, &cr) == XKSM_OK &&
+                cr.text && cr.text_len > 0 && cr.text_len < bl) {
+                body = cr.text;
+                bl = cr.text_len;
+            }
+        }
         size_t eff_per = is_code ? (per_hit + per_hit / 2) : per_hit;
         size_t keep = coherent_cut(body, bl, eff_per, is_code);
         buf ln = {0};
@@ -1294,12 +1308,21 @@ static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char 
             ++shown;
         }
         free(ln.p);
+        xksm_compress_free(&cr);
         free(clean.p);
         xksm_memory_free(&m);
         if (out->n + 80 > total_cap)
             break;
     }
     return shown;
+}
+
+static size_t format_hits_ids(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
+                              size_t k, size_t per_hit, size_t total_cap, int show_harness,
+                              xksm_id *shown_ids, buf *out)
+{
+    return format_hits_ids_opt(x, ids, n, exclude_session, k, per_hit, total_cap, show_harness,
+                               NULL, shown_ids, out);
 }
 
 static size_t format_hits(xksm *x, const xksm_id *ids, size_t n, const char *exclude_session,
@@ -1474,6 +1497,71 @@ static int ptok_keep_fn(void *ctx, int64_t id)
         k->verdict[k->n++] = (int8_t)keep;
     }
     return keep;
+}
+
+typedef struct opt_tool_sig {
+    uint64_t call_hash;
+    uint64_t env_hash;
+} opt_tool_sig;
+
+static void opt_record_tool_hist(const hctx *h, const char *sid, const char *tool_name,
+                                 const char *tool_ctx, size_t tool_ctx_len)
+{
+    if (!h || !h->x || !sid || !*sid || (!tool_name && !tool_ctx_len))
+        return;
+    char tk[256];
+    snprintf(tk, sizeof tk, "%s:tool_hist:%s", h->harness, sid);
+    opt_tool_sig hist[8];
+    size_t got = 0, n = 0;
+    if (xksm_kv_get(h->x, tk, hist, sizeof hist, &got) == XKSM_OK && got <= sizeof hist)
+        n = got / sizeof hist[0];
+    const char *tn = (tool_name && *tool_name) ? tool_name : "tool";
+    opt_tool_sig cur;
+    cur.call_hash = xksm__fnv64(tn, strlen(tn));
+    cur.env_hash = tool_ctx_len ? xksm__fnv64(tool_ctx, tool_ctx_len) : 0ull;
+    if (n == 8u) {
+        memmove(&hist[0], &hist[1], 7u * sizeof hist[0]);
+        n = 7u;
+    }
+    hist[n++] = cur;
+    (void)xksm_kv_put(h->x, tk, hist, n * sizeof hist[0]);
+}
+
+/* Single fused xksm_stream pass on generation/stop hooks: collects ptok matches (when pa_out),
+ * stages local-RAM predictive prefetch (0 cloud tokens), commits/discards selectively, and runs
+ * the 5-signal safety-gated PTECA recurrence detector with persisted session tool-call history. */
+static void opt_stream_prefetch_and_recurrence(const hctx *h, const char *sid, const char *text,
+                                               size_t len, ptok_acc *pa_out)
+{
+    xksm_stream *s = NULL;
+    if (!h || !h->x || !text || !len || xksm_stream_open(h->x, &s) != XKSM_OK)
+        return;
+    ptok_keep kf = {.h = h, .sid = sid};
+    if (pa_out)
+        xksm_stream_set_filter(s, ptok_keep_fn, &kf);
+    if (sid && *sid) {
+        char tk[256];
+        snprintf(tk, sizeof tk, "%s:tool_hist:%s", h->harness, sid);
+        opt_tool_sig hist[8];
+        size_t got = 0;
+        if (xksm_kv_get(h->x, tk, hist, sizeof hist, &got) == XKSM_OK && got <= sizeof hist) {
+            size_t n = got / sizeof hist[0];
+            for (size_t i = 0; i < n; ++i) {
+                char tag[32];
+                snprintf(tag, sizeof tag, "t%016llx", (unsigned long long)hist[i].call_hash);
+                xksm_stream_record_tool_call(s, tag, "", hist[i].env_hash);
+            }
+        }
+    }
+    (void)xksm_stream_feed(s, text, len, pa_out ? ptok_cb : NULL, pa_out);
+    (void)xksm_stream_finish(s, pa_out ? ptok_cb : NULL, pa_out);
+    if (xksm_stream_prefetch_stage(s) > 0u) {
+        xksm_prefetch_item pref[8];
+        (void)xksm_stream_prefetch_commit(s, 0.25f, NULL, 0u, pref, 8u);
+    }
+    xksm_recurrence_report rr = {0};
+    xksm_stream_check_recurrence(s, 0, 0, &rr);
+    xksm_stream_close(s);
 }
 
 static void ptok_collect(const hctx *h, const char *sid, const char *text, size_t len,
@@ -2442,6 +2530,47 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
         }
     }
 
+    /* Opt-in BF16 d1 Adaptive Choice Controller (Phase 0.8 A2): gated behind XKSM_D1_CHOICE=1
+     * and XKSM_D1_MODEL (off by default to protect sub-100ms hook latency). Classifies the query
+     * into {verbal, code, temporal, none} in one BF16 forward pass and adapts retrieval routing. */
+    if (env_size("XKSM_D1_CHOICE", 0) != 0) {
+        const char *d1m = getenv("XKSM_D1_MODEL");
+        if (d1m && *d1m) {
+            d1_model *dm = NULL;
+            d1_tok *dt = NULL;
+            if (d1_open(d1m, &dm) == 0 && d1_tok_open(dm, &dt) == 0) {
+                static const char *const keys[4] = {"A", "B", "C", "D"};
+                static const char *const descs[4] = {
+                    "verbal: general architectural discussion or prior decisions",
+                    "code: source files, symbols, compiler errors, or implementation details",
+                    "temporal: recent state changes, latest version, or time-sensitive facts",
+                    "none: trivial greeting or self-contained edit needing no memory recall"};
+                float probs[4] = {0};
+                if (d1_decide_choice(dm, dt, query,
+                                     "Which memory retrieval pool best serves this coding-agent turn?",
+                                     keys, descs, 4u, probs, 8) == 0) {
+                    size_t best_i = 0;
+                    for (size_t ci = 1; ci < 4u; ++ci)
+                        if (probs[ci] > probs[best_i])
+                            best_i = ci;
+                    if (best_i == 3u && probs[3] >= 0.55f) {
+                        d1_tok_close(dt);
+                        d1_close(dm);
+                        return 0;
+                    } else if (best_i == 1u) {
+                        min_cos *= 0.88;
+                        ngram_w = 0.014;
+                    } else if (best_i == 2u) {
+                        if (recency_days <= 0.0 || recency_days > 7.0)
+                            recency_days = 7.0;
+                    }
+                }
+            }
+            d1_tok_close(dt);
+            d1_close(dm);
+        }
+    }
+
     char trace_ns[80];
     snprintf(trace_ns, sizeof trace_ns, "%s-trace", h->ns);
 
@@ -2840,8 +2969,9 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                         cap_v = cap_dyn - min_c;
                     size_t pre_v = out->n;
                     bputs(out, "-- Context (verbal) --\n");
-                    size_t sv = format_hits_ids(h->x, cand_v, nsel_v, session, nsel_v, 600,
-                                                base + cap_v, cross_mode > 0, emitted, out);
+                    size_t sv = format_hits_ids_opt(h->x, cand_v, nsel_v, session, nsel_v, 600,
+                                                    base + cap_v, cross_mode > 0, query, emitted,
+                                                    out);
                     if (!sv) {
                         out->n = pre_v;
                         if (out->p)
@@ -2849,8 +2979,9 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     }
                     size_t pre_c = out->n;
                     bputs(out, "-- Code --\n");
-                    size_t sc = format_hits_ids(h->x, cand_c, nsel_c, session, nsel_c, 600,
-                                                base + cap_dyn, cross_mode > 0, emitted + sv, out);
+                    size_t sc = format_hits_ids_opt(h->x, cand_c, nsel_c, session, nsel_c, 600,
+                                                    base + cap_dyn, cross_mode > 0, query,
+                                                    emitted + sv, out);
                     if (!sc) {
                         out->n = pre_c;
                         if (out->p)
@@ -2860,12 +2991,14 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     sv_emitted = sv;
                     sc_emitted = sc;
                 } else if (nsel_v > 0) {
-                    shown = format_hits_ids(h->x, cand_v, nsel_v, session, nsel_v, 600,
-                                            base + cap_dyn, cross_mode > 0, emitted, out);
+                    shown = format_hits_ids_opt(h->x, cand_v, nsel_v, session, nsel_v, 600,
+                                                base + cap_dyn, cross_mode > 0, query, emitted,
+                                                out);
                     sv_emitted = shown;
                 } else {
-                    shown = format_hits_ids(h->x, cand_c, nsel_c, session, nsel_c, 600,
-                                            base + cap_dyn, cross_mode > 0, emitted, out);
+                    shown = format_hits_ids_opt(h->x, cand_c, nsel_c, session, nsel_c, 600,
+                                                base + cap_dyn, cross_mode > 0, query, emitted,
+                                                out);
                     sc_emitted = shown;
                 }
                 if (!shown) {
@@ -2887,6 +3020,33 @@ static size_t turn_context_eval(const hctx *h, const char *query, const char *se
                     "summary: ncand=0 (verbal=0 code=0) k_range=[%zu..%zu] k_dyn=0 "
                     "selected=0 (verbal=0 code=0) cap_dyn=0\n",
                     k_min, k_max);
+        }
+    }
+    /* Fast sub-ms reasoning-budget classification B*(q) reusing top hybrid hit (zero extra scan) */
+    if (!explain_out && query && *query && env_size("XKSM_OPT_BUDGET", 1) != 0) {
+        xksm_id top_id = 0;
+        double top_cos = 0.0;
+        if (r_v.count > 0 && r_v.hits[0].vector_score >= top_cos) {
+            top_id = r_v.hits[0].id;
+            top_cos = r_v.hits[0].vector_score;
+        }
+        if (r_c.count > 0 && r_c.hits[0].vector_score > top_cos) {
+            top_id = r_c.hits[0].id;
+            top_cos = r_c.hits[0].vector_score;
+        }
+        xksm_budget_opts bo = {0};
+        bo.skip_recall = 1;
+        bo.no_env_d1 = (env_size("XKSM_OPT_BUDGET_D1", 0) == 0);
+        bo.hint_reuse_id = top_id;
+        bo.hint_reuse_cos = top_cos;
+        xksm_budget_result br = {0};
+        if (xksm_estimate_budget(h->x, query, &bo, &br) == XKSM_OK && session && *session) {
+            char bk[256], bv[96];
+            snprintf(bk, sizeof bk, "%s:last_budget:%s", h->harness, session);
+            int bn = snprintf(bv, sizeof bv, "%u %u %lld", (unsigned)br.tier, br.token_budget,
+                              (long long)br.reuse_mem_id);
+            if (bn > 0)
+                (void)xksm_kv_put(h->x, bk, bv, (size_t)bn);
         }
     }
     xksm_session_list_free(slist, nslist);
@@ -3117,6 +3277,13 @@ static void ledger_append_hook(xksm *x, const xksm_hook_event *he)
     if (snprintf(fpath, sizeof fpath, "%s/%s.jsonl", hdir, ss) >= (int)sizeof fpath)
         return;
 
+    /* Open ledger file first and serialize chain update + append via flock(LOCK_EX)
+     * so concurrent subagent hooks never interleave call_seq or chain_sha256. */
+    int fd = open(fpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return;
+    (void)flock(fd, LOCK_EX);
+
     /* Chain SHA-256 across calls of this session in KV (hashes only, zero plaintext) */
     uint8_t prev[32] = {0}, chain[32] = {0};
     char ck[256], sk[256];
@@ -3147,9 +3314,6 @@ static void ledger_append_hook(xksm *x, const xksm_hook_event *he)
     char bhex[65], chex[65];
     hex64(he->block_sha256, bhex);
     hex64(chain, chex);
-    int fd = open(fpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
-    if (fd < 0)
-        return;
     char jline[512];
     int n = snprintf(jline, sizeof jline,
                      "{\"ts_us\":%lld,\"call\":%lld,\"event\":\"%s\",\"phase\":%u,"
@@ -3161,6 +3325,7 @@ static void ledger_append_hook(xksm *x, const xksm_hook_event *he)
         ssize_t wr = write(fd, jline, (size_t)n);
         (void)wr;
     }
+    (void)flock(fd, LOCK_UN);
     close(fd);
 }
 
@@ -3299,8 +3464,8 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
             xksm_telemetry_record_pteca(h->x, 0ull, ngr.query_tokens, ngr.query_tokens, 0ull,
                                         0ull, 0ull, 0ull, 0ull, 0ull, 0ull);
             {
-                ptok_acc pa = {0}; /* generated tokens -> pending evidence for the next pre-hook */
-                ptok_collect(h, sid, gtxt, glen, &pa);
+                ptok_acc pa = {0}; /* fused stream: ptok evidence + local prefetch + 5-signal recurrence */
+                opt_stream_prefetch_and_recurrence(h, sid, gtxt, glen, &pa);
                 ptok_pending_put(h, sid, &pa);
                 ptok_acc_free(&pa);
             }
@@ -3312,10 +3477,6 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
             }
             record_hook_telemetry(h->x, h->harness, "PostGen", sid, gtxt, ngr.count, NULL, t_g0,
                                   &pre_t);
-            {
-                xksm_recurrence_report rr = {0};
-                (void)xksm_analyze_recurrence(h->x, gtxt, glen, NULL, 0, 0, &rr);
-            }
             xksm_ngram_free(&ngr);
             maintain(h->x, 0);
         }
@@ -3326,6 +3487,19 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
             ingest_transcript(h, tr, sid, cwd, env_size("XKSM_INGEST_BUDGET", 8u << 20), &st);
         if (st.compacted)
             inj_clear(h, sid);
+        if (strcmp(ev, "SessionStart") != 0 && (hi->tool_name.n || hi->tool_ctx.n)) {
+            opt_record_tool_hist(h, sid, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n);
+            size_t cmin = env_size("XKSM_OPT_CONDENSE_MIN", 512);
+            if (env_size("XKSM_OPT_CONDENSE", 1) != 0 && hi->tool_ctx.n >= cmin) {
+                xksm_condense_opts co = {0};
+                co.tool_name = hi->tool_name.n ? bs(&hi->tool_name) : "tool";
+                co.exit_code = -1;
+                co.store_full = 0; /* lossless raw tool_result is stored via transcript/live */
+                xksm_condense_result cr = {0};
+                (void)xksm_condense_observation(h->x, bs(&hi->tool_ctx), hi->tool_ctx.n, &co, &cr);
+                xksm_condense_free(&cr);
+            }
+        }
         maintain(h->x, 0);
         fputs("{}\n", stdout);
     } else if (!strcmp(ev, "Stop")) {
@@ -3333,6 +3507,12 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
             ingest_transcript(h, tr, sid, cwd, 0, &st);
         if (st.compacted)
             inj_clear(h, sid);
+        if (hi->last.n) {
+            ptok_acc pa = {0};
+            opt_stream_prefetch_and_recurrence(h, sid, bs(&hi->last), hi->last.n, &pa);
+            ptok_pending_put(h, sid, &pa);
+            ptok_acc_free(&pa);
+        }
         maintain(h->x, 1);
         fputs("{\"decision\":\"allow\"}\n", stdout);
     } else {
@@ -3394,6 +3574,25 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             inj_clear(h, sid);
         if (post_ev && st.trace == 0 && hi->tool_ctx.n && !strcmp(h->harness, "codex"))
             live(h, sid, cwd, "tool_result", &hi->tool_ctx, &st);
+        const char *eff_tool_ctx = bs(&hi->tool_ctx);
+        size_t eff_tool_ctx_n = hi->tool_ctx.n;
+        xksm_condense_result obs_cr = {0};
+        if (post_ev && (hi->tool_name.n || hi->tool_ctx.n)) {
+            opt_record_tool_hist(h, sid, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n);
+            size_t cmin = env_size("XKSM_OPT_CONDENSE_MIN", 512);
+            if (env_size("XKSM_OPT_CONDENSE", 1) != 0 && hi->tool_ctx.n >= cmin) {
+                xksm_condense_opts co = {0};
+                co.tool_name = hi->tool_name.n ? bs(&hi->tool_name) : "tool";
+                co.exit_code = -1;
+                co.store_full = 0; /* raw tool_result already preserved losslessly in Artichoke */
+                if (xksm_condense_observation(h->x, bs(&hi->tool_ctx), hi->tool_ctx.n, &co,
+                                              &obs_cr) == XKSM_OK &&
+                    obs_cr.digest && obs_cr.digest_len > 0) {
+                    eff_tool_ctx = obs_cr.digest;
+                    eff_tool_ctx_n = obs_cr.digest_len;
+                }
+            }
+        }
         uint64_t turn = next_turn_seq(h, sid);
         char ap[801] = {0};
         size_t apn = 0;
@@ -3424,8 +3623,9 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             }
         }
         buf q = {0}, ctx = {0};
-        build_turn_query(qp, qpn, bs(&hi->tool_name), bs(&hi->tool_ctx), hi->tool_ctx.n,
+        build_turn_query(qp, qpn, bs(&hi->tool_name), eff_tool_ctx, eff_tool_ctx_n,
                          bs(&tctx), tctx.n, &st, 1, &q);
+        xksm_condense_free(&obs_cr);
         free(tctx.p);
         xksm_telemetry pre_t = {0};
         (void)xksm_telemetry_get(h->x, &pre_t);
@@ -3467,8 +3667,8 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             xksm_telemetry_record_pteca(h->x, 0ull, ngr.query_tokens, ngr.query_tokens, 0ull,
                                         0ull, 0ull, 0ull, 0ull, 0ull, 0ull);
             {
-                ptok_acc pa = {0}; /* generated tokens -> pending evidence for the next pre-hook */
-                ptok_collect(h, sid, gtxt, glen, &pa);
+                ptok_acc pa = {0}; /* fused stream: ptok evidence + local prefetch + 5-signal recurrence */
+                opt_stream_prefetch_and_recurrence(h, sid, gtxt, glen, &pa);
                 ptok_pending_put(h, sid, &pa);
                 ptok_acc_free(&pa);
             }
@@ -3480,10 +3680,6 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             }
             record_hook_telemetry(h->x, h->harness, "PostGen", sid, gtxt, ngr.count, NULL, t_g0,
                                   &pre_t);
-            {
-                xksm_recurrence_report rr = {0};
-                (void)xksm_analyze_recurrence(h->x, gtxt, glen, NULL, 0, 0, &rr);
-            }
             xksm_ngram_free(&ngr);
             maintain(h->x, 0);
         }
@@ -3494,9 +3690,9 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             ingest_transcript(h, tr, sid, cwd, 0, &st);
         if (stop_ev) {
             live(h, sid, cwd, "assistant", &hi->last, &st);
-            if (hi->last.n) { /* final reply tokens -> pending evidence for the next prompt */
+            if (hi->last.n) { /* fused stream: final reply ptok + local prefetch + recurrence */
                 ptok_acc pa = {0};
-                ptok_collect(h, sid, bs(&hi->last), hi->last.n, &pa);
+                opt_stream_prefetch_and_recurrence(h, sid, bs(&hi->last), hi->last.n, &pa);
                 ptok_pending_put(h, sid, &pa);
                 ptok_acc_free(&pa);
             }
@@ -8790,8 +8986,11 @@ typedef struct lc_blk {
 } lc_blk;
 
 typedef struct lc_rec {
+    int kind; /* 0 = omp msg ledger, 1 = xksm hook ledger */
     long call, n, nb;
+    uint32_t block_len, phase;
     int claim_prefix, has_claim, has_chain, plaintext_leak;
+    char block_sha[65];
     char chain[65];
     char (*m)[65];
     lc_blk *b;
@@ -8802,20 +9001,49 @@ static int lc_hexval(char c)
     return (c <= '9') ? (c - '0') : (c - 'a' + 10);
 }
 
+static void lc_hex_to_bytes(const char hex[65], uint8_t out[32])
+{
+    for (int j = 0; j < 32; ++j)
+        out[j] = (uint8_t)((lc_hexval(hex[2 * j]) << 4) | lc_hexval(hex[2 * j + 1]));
+}
+
 static int lc_chain_ok(const lc_rec *r)
 {
     size_t nbytes = (size_t)(r->n > 0 ? r->n : 1) * 32u;
     uint8_t *bufp = malloc(nbytes);
     if (!bufp)
         return 0;
-    for (long i = 0; i < r->n; ++i) {
-        for (int j = 0; j < 32; ++j)
-            bufp[(size_t)i * 32u + (size_t)j] =
-                (uint8_t)((lc_hexval(r->m[i][2 * j]) << 4) | lc_hexval(r->m[i][2 * j + 1]));
-    }
+    for (long i = 0; i < r->n; ++i)
+        lc_hex_to_bytes(r->m[i], bufp + (size_t)i * 32u);
     uint8_t d[32];
     xksm_sha256_digest(bufp, (size_t)r->n * 32u, d);
     free(bufp);
+    char hx[65];
+    for (int j = 0; j < 32; ++j)
+        snprintf(hx + 2 * j, 3u, "%02x", d[j]);
+    return !strcmp(hx, r->chain);
+}
+
+static int lc_hook_chain_ok(const lc_rec *r, const uint8_t prev_chain[32])
+{
+    uint8_t bdig[32];
+    lc_hex_to_bytes(r->block_sha, bdig);
+    xksm_sha256 sha;
+    xksm__sha256_init(&sha);
+    xksm__sha256_update(&sha, prev_chain, 32u);
+    xksm__sha256_update(&sha, bdig, 32u);
+    uint8_t meta[8];
+    meta[0] = (uint8_t)(r->block_len & 0xFFu);
+    meta[1] = (uint8_t)((r->block_len >> 8) & 0xFFu);
+    meta[2] = (uint8_t)((r->block_len >> 16) & 0xFFu);
+    meta[3] = (uint8_t)((r->block_len >> 24) & 0xFFu);
+    meta[4] = (uint8_t)(r->phase & 0xFFu);
+    meta[5] = (uint8_t)((r->phase >> 8) & 0xFFu);
+    meta[6] = (uint8_t)((r->phase >> 16) & 0xFFu);
+    meta[7] = (uint8_t)((r->phase >> 24) & 0xFFu);
+    xksm__sha256_update(&sha, meta, sizeof meta);
+    uint8_t d[32];
+    xksm__sha256_final(&sha, d);
     char hx[65];
     for (int j = 0; j < 32; ++j)
         snprintf(hx + 2 * j, 3u, "%02x", d[j]);
@@ -8854,16 +9082,40 @@ static int lc_hex64(const char *p, char *out)
 
 static int lc_parse(const char *s, lc_rec *r)
 {
+    r->kind = 0;
     r->call = lc_num(s, "\"call\":");
     r->n = 0;
     r->nb = 0;
+    r->block_len = 0;
+    r->phase = 0;
+    r->block_sha[0] = '\0';
+    r->chain[0] = '\0';
     r->plaintext_leak = (strstr(s, "\"content\":") != NULL || strstr(s, "\"text\":") != NULL ||
                          strstr(s, "\"prompt\":") != NULL);
     int c = lc_boolv(s, "\"prev_is_prefix\":");
     r->has_claim = c >= 0;
     r->claim_prefix = c == 1;
     const char *p = strstr(s, "\"msg_sha256\":[");
-    if (!p || r->call < 0)
+    if (!p) {
+        /* Format B: XKS-Memory hook ledger (block_sha256 + chain_sha256 + prefix_ok) */
+        const char *bs = strstr(s, "\"block_sha256\":\"");
+        const char *cs = strstr(s, "\"chain_sha256\":\"");
+        long blen = lc_num(s, "\"block_len\":");
+        long ph = lc_num(s, "\"phase\":");
+        int pok = lc_boolv(s, "\"prefix_ok\":");
+        if (!bs || !cs || r->call < 0 || blen < 0 || ph < 0 || pok < 0)
+            return 0;
+        if (!lc_hex64(bs + 16, r->block_sha) || !lc_hex64(cs + 16, r->chain))
+            return 0;
+        r->kind = 1;
+        r->block_len = (uint32_t)blen;
+        r->phase = (uint32_t)ph;
+        r->has_claim = 1;
+        r->claim_prefix = pok == 1;
+        r->has_chain = 1;
+        return 1;
+    }
+    if (r->call < 0)
         return 0;
     p += 14;
     while (*p == '"') {
@@ -8930,6 +9182,8 @@ static int lc_audit_file(const char *path)
     long lines = 0, calls = 0, bad = 0, ok = 0, broke = 0, resets = 0, claim_wrong = 0;
     long blk_moved = 0, fresh_bad = 0, multi_new = 0, have_prev = 0;
     long chain_bad = 0, chain_missing = 0, leaks = 0;
+    uint8_t prev_hook_chain[32] = {0};
+    int have_hook_chain = 0;
     while (getline(&lnbuf, &cap, f) > 0) {
         lines++;
         if (!lc_parse(lnbuf, cur)) {
@@ -8939,45 +9193,76 @@ static int lc_audit_file(const char *path)
         calls++;
         if (cur->plaintext_leak)
             leaks++;
-        if (!cur->has_chain)
-            chain_missing++;
-        else if (!lc_chain_ok(cur)) {
-            chain_bad++;
-            printf("  call %ld: chain_sha256 MISMATCH\n", cur->call);
-        }
-        if (have_prev) {
-            int pref = cur->n >= prev->n;
-            for (long i = 0; pref && i < prev->n; ++i)
-                pref = !strcmp(cur->m[i], prev->m[i]);
-            if (cur->has_claim && cur->claim_prefix != pref)
-                claim_wrong++;
-            if (pref)
-                ok++;
-            else if (cur->n < prev->n)
-                resets++;
-            else {
-                broke++;
-                printf("  call %ld: PREFIX BREAK (n %ld -> %ld)\n", cur->call, prev->n, cur->n);
-            }
-            if (pref) {
-                for (long i = 0; i < prev->nb; ++i) {
-                    int found = 0;
-                    for (long j = 0; j < cur->nb && !found; ++j)
-                        found = cur->b[j].pos == prev->b[i].pos && cur->b[j].len == prev->b[i].len &&
-                                !strcmp(cur->b[j].sha, prev->b[i].sha);
-                    if (!found) {
-                        blk_moved++;
-                        printf("  call %ld: block pos %ld from call %ld missing/changed\n",
-                               cur->call, prev->b[i].pos, prev->call);
-                    }
+        if (cur->kind == 1) {
+            /* XKS-Memory hook ledger: verify SHA-256 chain across sequential calls */
+            if (cur->call == 1) {
+                uint8_t zeros[32] = {0};
+                if (!lc_hook_chain_ok(cur, zeros)) {
+                    chain_bad++;
+                    printf("  call %ld: hook chain_sha256 MISMATCH (genesis)\n", cur->call);
                 }
-                if (cur->nb - prev->nb > 1)
-                    multi_new++;
+            } else if (have_hook_chain && have_prev && prev->kind == 1 && cur->call == prev->call + 1) {
+                if (!lc_hook_chain_ok(cur, prev_hook_chain)) {
+                    chain_bad++;
+                    printf("  call %ld: hook chain_sha256 MISMATCH\n", cur->call);
+                }
             }
+            lc_hex_to_bytes(cur->chain, prev_hook_chain);
+            have_hook_chain = 1;
+            if (have_prev && prev->kind == 1) {
+                if (!cur->claim_prefix) {
+                    broke++;
+                    printf("  call %ld: HOOK PREFIX BREAK\n", cur->call);
+                } else if (cur->call <= prev->call) {
+                    resets++;
+                } else {
+                    ok++;
+                }
+            } else if (!cur->claim_prefix) {
+                broke++;
+                printf("  call %ld: HOOK PREFIX BREAK\n", cur->call);
+            }
+        } else {
+            if (!cur->has_chain)
+                chain_missing++;
+            else if (!lc_chain_ok(cur)) {
+                chain_bad++;
+                printf("  call %ld: chain_sha256 MISMATCH\n", cur->call);
+            }
+            if (have_prev && prev->kind == 0) {
+                int pref = cur->n >= prev->n;
+                for (long i = 0; pref && i < prev->n; ++i)
+                    pref = !strcmp(cur->m[i], prev->m[i]);
+                if (cur->has_claim && cur->claim_prefix != pref)
+                    claim_wrong++;
+                if (pref)
+                    ok++;
+                else if (cur->n < prev->n)
+                    resets++;
+                else {
+                    broke++;
+                    printf("  call %ld: PREFIX BREAK (n %ld -> %ld)\n", cur->call, prev->n, cur->n);
+                }
+                if (pref) {
+                    for (long i = 0; i < prev->nb; ++i) {
+                        int found = 0;
+                        for (long j = 0; j < cur->nb && !found; ++j)
+                            found = cur->b[j].pos == prev->b[i].pos && cur->b[j].len == prev->b[i].len &&
+                                    !strcmp(cur->b[j].sha, prev->b[i].sha);
+                        if (!found) {
+                            blk_moved++;
+                            printf("  call %ld: block pos %ld from call %ld missing/changed\n",
+                                   cur->call, prev->b[i].pos, prev->call);
+                        }
+                    }
+                    if (cur->nb - prev->nb > 1)
+                        multi_new++;
+                }
+            }
+            for (long j = 0; j + 1 < cur->nb; ++j)
+                if (cur->b[j].fresh)
+                    fresh_bad++;
         }
-        for (long j = 0; j + 1 < cur->nb; ++j)
-            if (cur->b[j].fresh)
-                fresh_bad++;
         lc_rec *t = prev;
         prev = cur;
         cur = t;

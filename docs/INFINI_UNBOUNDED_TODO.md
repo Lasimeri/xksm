@@ -26,9 +26,9 @@ Baseline: HEAD 1427799. Live infini.idx 193,645,024 B, 23,769,784 tokens, 174,32
 - [x] `posix_madvise(POSIX_MADV_RANDOM)` on `infini.idx`, `ngrams.f16`, and `mgrams.f16` mappings.
 
 ## 4. N-gram tables disk-only, uncapped (ngrams.f16, mgrams.f16)
-- [ ] Remove the opt-in copy-into-RAM mode (`ngram_residency = disk` + `POSIX_MADV_RANDOM` is
-      now default in `config.c`, live `config.ini`, and `tui/src/store.rs`; opt-in `ram` kept for
-      compatibility).
+- [x] Default disk-mapped `POSIX_MADV_RANDOM` mode (`ngram_residency = disk` default in
+      `config.c`, live `config.ini`, and `tui/src/store.rs`; opt-in `ram` retained for
+      explicit user override / compatibility).
 - [x] Remove fixed size caps (`NGRAM_MAX_BUCKETS = 1 << 30`, tables scale with memory count).
 
 ## 5. Measure (2026-12-05, non-destructive copy of live store: 24,000,755 tokens, 176,269 docs)

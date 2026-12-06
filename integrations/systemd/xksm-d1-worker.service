@@ -1,0 +1,13 @@
+[Unit]
+Description=XKS-Memory Background BF16 d1 Correction and Temporal Validity Worker
+After=local-fs.target
+ConditionPathExists=%h/.config/xks-memory/d1.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/xks-memory/d1.env
+ExecStart=%h/.local/bin/xksm d1-worker ${XKSM_D1_MODEL} --queue-only 16
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=4G
+TimeoutStartSec=120

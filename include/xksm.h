@@ -1143,6 +1143,10 @@ typedef struct xksm_budget_opts {
     const char *ns;          /* optional namespace scope for historical solution lookup */
     const char *d1_model;    /* optional BF16 d1 GGUF path; NULL = model-free statistical estimator */
     int d1_threads;          /* threads for optional d1 forward (0 = auto) */
+    int skip_recall;         /* 1 = reuse hint_reuse_id/cos from caller without extra hybrid scan */
+    int no_env_d1;           /* 1 = ignore XKSM_D1_MODEL env var (force sub-ms statistical path) */
+    xksm_id hint_reuse_id;   /* caller-supplied top hit id when skip_recall != 0 */
+    double hint_reuse_cos;   /* caller-supplied top hit cosine when skip_recall != 0 */
 } xksm_budget_opts;
 
 typedef struct xksm_budget_result {

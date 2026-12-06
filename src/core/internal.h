@@ -94,6 +94,22 @@ size_t xksm__cache_l3_bytes(const xksm *x);
 size_t xksm__cache_recall_hot(xksm *x, xksm_id *ids, double *scores, size_t cap,
                               uint32_t min_bits);
 
+typedef struct xksm_shm_cache_info {
+    int attached;
+    uint32_t slots;
+    uint32_t slot_bytes;
+    uint64_t total_bytes;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t puts;
+    uint64_t evictions;
+    uint64_t stale_evictions;
+    uint64_t corrupt_recoveries;
+    uint64_t dead_lock_recoveries;
+} xksm_shm_cache_info;
+
+void xksm__cache_shm_stats(const xksm *x, xksm_shm_cache_info *out);
+
 /* Local loopback HTTP API (src/api/http_server.c). */
 int xksm_http_serve(xksm *x, uint16_t port);
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic XKS-Memory Background BF16 d1 Queue Drain
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=10min
+RandomizedDelaySec=60s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

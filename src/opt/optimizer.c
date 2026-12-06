@@ -834,7 +834,17 @@ xksm_status xksm_estimate_budget(xksm *db, const char *query, const xksm_budget_
     xksm_id reuse_id = 0;
     double reuse_cos = 0.0;
     int reuse_verified = 0;
-    {
+    if (opts && opts->skip_recall) {
+        if (opts->hint_reuse_id > 0) {
+            char sk[64], sv[32];
+            size_t svl = 0;
+            snprintf(sk, sizeof sk, "opt:verified_sol:%lld", (long long)opts->hint_reuse_id);
+            reuse_id = opts->hint_reuse_id;
+            reuse_cos = opts->hint_reuse_cos;
+            if (xksm_kv_get(db, sk, sv, sizeof(sv) - 1u, &svl) == XKSM_OK)
+                reuse_verified = 1;
+        }
+    } else {
         xksm_hybrid_opts ho = {0};
         ho.ns = opts ? opts->ns : NULL;
         ho.limit = 5;
@@ -896,8 +906,9 @@ xksm_status xksm_estimate_budget(xksm *db, const char *query, const xksm_budget_
 
     /* 4. Optional BF16 d1 GGUF decision classifier (zero F16C, AVX2+FMA3/SSE3) */
     int used_d1 = 0;
-    const char *d1p = (opts && opts->d1_model && *opts->d1_model) ? opts->d1_model
-                                                                  : getenv("XKSM_D1_MODEL");
+    const char *d1p = (opts && opts->d1_model && *opts->d1_model)
+                          ? opts->d1_model
+                          : ((opts && opts->no_env_d1) ? NULL : getenv("XKSM_D1_MODEL"));
     if (d1p && *d1p) {
         d1_model *dm = NULL;
         d1_tok *dt = NULL;

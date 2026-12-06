@@ -620,6 +620,22 @@ if [ -f "$src/integrations/systemd/xksm-login-build.service" ]; then
     fi
 fi
 
+# ---- optional systemd --user background BF16 d1 correction/temporal worker -----------------
+if [ -f "$src/integrations/systemd/xksm-d1-worker.service" ] && [ -f "$src/integrations/systemd/xksm-d1-worker.timer" ]; then
+    sd_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$sd_dir"
+    sed "s|%h/.local/bin/xksm|$bin|g" "$src/integrations/systemd/xksm-d1-worker.service" > "$sd_dir/xksm-d1-worker.service"
+    cp -f "$src/integrations/systemd/xksm-d1-worker.timer" "$sd_dir/xksm-d1-worker.timer"
+    chmod 644 "$sd_dir/xksm-d1-worker.service" "$sd_dir/xksm-d1-worker.timer"
+    echo "== installed optional systemd user units: xksm-d1-worker.{service,timer}"
+    if have systemctl; then
+        systemctl --user daemon-reload > /dev/null 2>&1 || true
+        if [ -f "$cfg_dir/d1.env" ] && systemctl --user enable --now xksm-d1-worker.timer > /dev/null 2>&1; then
+            echo "  enabled xksm-d1-worker.timer (d1.env detected; idle-nice queue drain)"
+        fi
+    fi
+fi
+
 if [ "$backfill" = 1 ]; then
     echo "== backfill Claude Code transcripts"
     "$bin" transcripts

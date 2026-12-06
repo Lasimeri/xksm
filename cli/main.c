@@ -823,20 +823,68 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(cmd, "d1-worker") && argc >= 3) {
-        /* Background d1 decision worker: evaluates memory relevance/validity for recent memories
-         * and writes model-free d1:corr:<id> weights into KV so query-time recall stays model-free. */
+        /* Background d1 decision worker (Phase 0.8 F2 + T3):
+         *   1. Drains async per-hook correction queues (<harness>:d1_correct_q), writing
+         *      model-free d1:corr:<id> weights into KV so query-time recall stays model-free.
+         *   2. For substantive memories (p_yes >= 0.72), checks top older same-namespace
+         *      candidates (cos >= 0.75) for direct temporal supersession/contradiction and
+         *      marks superseded older memories via xksm_memory_set_state + lineage.idx
+         *      (disable with --no-supersede; drain queues only with --queue-only). */
         const char *mpath = argv[2];
-        const char *query = (argc >= 4) ? argv[3] : "architecture cache memory";
-        int limit = (argc >= 5) ? atoi(argv[4]) : 16;
-        const char *inst = (argc >= 6)
-                               ? argv[5]
-                               : "Is this text substantive technical explanation or knowledge worth recalling, "
-                                 "rather than a raw compiler log, ls file listing, or tool status wrapper?";
+        const char *query = "architecture cache memory";
+        int limit = 16;
+        int queue_only = 0;
+        int do_supersede = 1;
+        const char *inst =
+            "Is this text substantive technical explanation or knowledge worth recalling, "
+            "rather than a raw compiler log, ls file listing, or tool status wrapper?";
+        int pos = 0;
+        for (int ai = 3; ai < argc; ++ai) {
+            if (!strcmp(argv[ai], "--queue-only")) {
+                queue_only = 1;
+            } else if (!strcmp(argv[ai], "--no-supersede")) {
+                do_supersede = 0;
+            } else if (!strcmp(argv[ai], "--supersede")) {
+                do_supersede = 1;
+            } else {
+                if (pos == 0) {
+                    if (queue_only && argv[ai][0] >= '0' && argv[ai][0] <= '9')
+                        limit = atoi(argv[ai]);
+                    else
+                        query = argv[ai];
+                } else if (pos == 1) {
+                    limit = atoi(argv[ai]);
+                } else if (pos == 2) {
+                    inst = argv[ai];
+                }
+                ++pos;
+            }
+        }
         if (limit < 1) limit = 1;
         if (limit > 64) limit = 64;
         char def_p[4096];
         if (!xksm_cli_default_store(def_p, sizeof def_p, 0) || open_or_report(def_p, &x))
             return 1;
+        /* In --queue-only mode, check whether any queue key exists before loading the 3.4 GiB GGUF. */
+        static const char *const q_harnesses[] = {"claude-code", "agy", "omp", "codex", "cursor"};
+        if (queue_only) {
+            int any_q = 0;
+            for (size_t hi = 0; hi < sizeof q_harnesses / sizeof q_harnesses[0]; ++hi) {
+                char qk[128];
+                size_t got = 0;
+                uint8_t probe[8];
+                snprintf(qk, sizeof qk, "%s:d1_correct_q", q_harnesses[hi]);
+                if (xksm_kv_get(x, qk, probe, sizeof probe, &got) == XKSM_OK && got > 0) {
+                    any_q = 1;
+                    break;
+                }
+            }
+            if (!any_q) {
+                printf("d1-worker: 0 queued items (fast idle exit)\n");
+                xksm_close(x);
+                return 0;
+            }
+        }
         d1_model *dm = NULL;
         d1_tok *dt = NULL;
         if (d1_open(mpath, &dm) != 0 || d1_tok_open(dm, &dt) != 0) {
@@ -846,10 +894,72 @@ int main(int argc, char **argv)
             xksm_close(x);
             return 1;
         }
-        size_t scored = 0;
+        size_t scored = 0, superseded = 0;
+        const char *sup_inst =
+            "Does the NEWER statement directly supersede, replace, or contradict the OLDER claim?";
+        /* Helper macro for T3 temporal supersession check on one newly scored substantive memory */
+#define D1_CHECK_SUPERSEDE(MEM_VAR, STATE_STR, PY_VAL)                                             \
+    do {                                                                                           \
+        if (do_supersede && (PY_VAL) >= 0.72f && (MEM_VAR).state == XKSM_STATE_ACTIVE &&           \
+            (MEM_VAR).ns && *(MEM_VAR).ns) {                                                       \
+            xksm_hybrid_opts sho = {0};                                                            \
+            sho.ns = (MEM_VAR).ns;                                                                 \
+            sho.limit = 4u;                                                                        \
+            xksm_hybrid_result shr = {0};                                                          \
+            if (xksm_semantic_recall(x, (STATE_STR), NULL, &sho, &shr) == XKSM_OK) {               \
+                size_t checked_old = 0;                                                            \
+                for (size_t sj = 0; sj < shr.count && checked_old < 2u; ++sj) {                    \
+                    if (shr.hits[sj].id <= 0 || shr.hits[sj].id >= (MEM_VAR).id ||                 \
+                        shr.hits[sj].vector_score < 0.75)                                          \
+                        continue;                                                                  \
+                    xksm_memory om;                                                                \
+                    if (xksm_memory_get(x, shr.hits[sj].id, &om) != XKSM_OK)                       \
+                        continue;                                                                  \
+                    if (om.state == XKSM_STATE_ACTIVE) {                                           \
+                        char cmp_st[1024];                                                         \
+                        size_t ol = om.text_len < 420u ? om.text_len : 420u;                       \
+                        size_t nl = (MEM_VAR).text_len < 420u ? (MEM_VAR).text_len : 420u;         \
+                        snprintf(cmp_st, sizeof cmp_st, "OLDER: %.*s\nNEWER: %.*s", (int)ol,        \
+                                 om.text, (int)nl, (MEM_VAR).text);                                \
+                        float psup = 0.0f;                                                         \
+                        if (d1_decide_noul(dm, dt, cmp_st, sup_inst, &psup, 8) == 0) {             \
+                            char vk[48];                                                           \
+                            float pval = 1.0f - psup;                                              \
+                            snprintf(vk, sizeof vk, "d1:valid:%lld", (long long)om.id);            \
+                            (void)xksm_kv_put(x, vk, &pval, sizeof pval);                          \
+                            if (psup >= 0.82f) {                                                   \
+                                int64_t eff = (MEM_VAR).event_us != XKSM_TIME_NONE                 \
+                                                  ? (MEM_VAR).event_us                             \
+                                                  : (MEM_VAR).created_us;                          \
+                                if (xksm_memory_set_state(x, om.id, XKSM_STATE_SUPERSEDED, eff) == \
+                                    XKSM_OK) {                                                     \
+                                    art_lineage_rec lrec = {0};                                    \
+                                    xksm_memory_lineage cur_l = {0};                               \
+                                    if (xksm_memory_lineage_get(x, om.id, &cur_l) == XKSM_OK) {    \
+                                        lrec.valid_from_us = cur_l.valid_from_us;                  \
+                                        lrec.consolidated_to = cur_l.consolidated_to;              \
+                                    }                                                              \
+                                    lrec.valid_until_us = eff;                                     \
+                                    lrec.superseded_by = (MEM_VAR).id;                             \
+                                    (void)art_lineage_set(x->art, om.id, &lrec);                   \
+                                    printf("d1-worker [T3] superseded id=%lld -> %lld "            \
+                                           "(p_sup=%.4f)\n",                                       \
+                                           (long long)om.id, (long long)(MEM_VAR).id, psup);       \
+                                    ++superseded;                                                  \
+                                }                                                                  \
+                            }                                                                      \
+                            ++checked_old;                                                         \
+                        }                                                                          \
+                    }                                                                              \
+                    xksm_memory_free(&om);                                                         \
+                }                                                                                  \
+                xksm_hybrid_free(&shr);                                                            \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+
         /* Phase 0.8 F2: drain async per-hook correction queues (<harness>:d1_correct_q) first */
         {
-            static const char *const q_harnesses[] = {"claude-code", "agy", "omp", "codex", "cursor"};
             typedef struct d1_corr_item {
                 int64_t mem_id;
                 char query[192];
@@ -880,6 +990,7 @@ int main(int argc, char **argv)
                         printf("d1-worker [queue:%s] id=%lld p_yes=%.4f\n", q_harnesses[hi],
                                (long long)m.id, py);
                         ++scored;
+                        D1_CHECK_SUPERSEDE(m, state, py);
                     }
                     xksm_memory_free(&m);
                 }
@@ -892,7 +1003,8 @@ int main(int argc, char **argv)
         xksm_hybrid_opts ho = {0};
         ho.limit = (size_t)limit;
         xksm_hybrid_result hr = {0};
-        if (scored < (size_t)limit && xksm_semantic_recall(x, query, NULL, &ho, &hr) == XKSM_OK) {
+        if (!queue_only && scored < (size_t)limit &&
+            xksm_semantic_recall(x, query, NULL, &ho, &hr) == XKSM_OK) {
             for (size_t i = 0; i < hr.count && scored < (size_t)limit; ++i) {
                 xksm_memory m;
                 if (xksm_memory_get(x, hr.hits[i].id, &m) != XKSM_OK)
@@ -908,12 +1020,15 @@ int main(int argc, char **argv)
                     (void)xksm_kv_put(x, ck, &py, sizeof py);
                     printf("d1-worker id=%lld p_yes=%.4f\n", (long long)m.id, py);
                     ++scored;
+                    D1_CHECK_SUPERSEDE(m, state, py);
                 }
                 xksm_memory_free(&m);
             }
             xksm_hybrid_free(&hr);
         }
-        printf("d1-worker: scored %zu memories (simd=%s)\n", scored, d1_simd_name());
+#undef D1_CHECK_SUPERSEDE
+        printf("d1-worker: scored %zu memories, superseded %zu (simd=%s)\n", scored, superseded,
+               d1_simd_name());
         d1_tok_close(dt);
         d1_close(dm);
         xksm_close(x);

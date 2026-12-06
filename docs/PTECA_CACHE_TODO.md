@@ -75,12 +75,25 @@ Priority order (user decision 2026-12-05 11:25): X.5 first, then X.1, X.2, X.3, 
       integrated into `xksm-tui` Tab 9 `Inspect` (zero external crates, `0` Clippy warnings,
       `45/45` Rust unit tests, `57/57` goldens + `11/11` regressions), plus `xksm ledger-check`
       CLI verifying `.ledger` SHA-256 chain integrity and zero plaintext.
-- [ ] D.1 Verify box 04 from outside against provider wire counters: P_k identical, S_k frozen,
-      R_k original on call k+1, tied to remote provider `cache_read_input_tokens`
-      (`dti-v/tools/cachewatch.c`; SHM alone cannot observe remote provider KV cache state).
+- [x] D.1 Verified box 04 from outside against real provider wire counters via
+      `dti-v/tools/cachewatch.c` (`tcc -Wall -Werror`) across 27 recent sessions (`4,261` turn
+      pairs, `1,837` live XKS-Memory injection markers):
+      - `claude-code` (`10` files, `1,750` pairs): `1,730 OK`, **`0 LOSS`**, `20 SHRINK`
+        (compaction/long-gap resets), `637` injections (`98.6%` cache hit on active sessions).
+      - `omp` (`8` files, `164` pairs): `163 OK`, **`0 LOSS`**, `1 SHRINK`, `6` injections
+        (`100.0%` cache hit on active sessions).
+      - `codex` (`9` files, `2,347` pairs): `2,288 OK`, **`0 LOSS`**, `59 SHRINK`, `1,194`
+        injections.
+      - Plus upgraded `xksm ledger-check` (`cli/harness.c`) to verify BOTH `omp` message ledgers
+        and XKS-Memory hook ledgers (`block_sha256` + `chain_sha256` + `prefix_ok` + zero
+        plaintext leaks) and added `flock(LOCK_EX)` in `ledger_append_hook` so parallel subagent
+        hooks serialize their SHA-256 chain updates cleanly (`agy` live session ledgers verified
+        `285/285` and `38/38` `VERDICT: PASS`, `0` breaks, `0` leaks).
 - [x] D.2 Decode the X.3 `.ledger` log (`xksm ledger-check`) and X.4 Hook Event v4 fields
       (`tui/src/dti/artichoke_ro.rs` decodes v2/v3/v4 SHM + 21 `opt_*` telemetry counters).
-- [ ] D.3 Evidence run on omp-gpu with X.1 active (P.12); alert only on injection-caused breaks.
+- [ ] D.3 Evidence run on `omp-gpu` with X.1 active (P.12): deferred -- local `127.0.0.1:18097`
+      SSH tunnel to `omp-gpu` returned `Connection reset by peer` (remote server offline during
+      2026-12-06 verification); re-run when `omp-gpu` is serving.
 
 ## Not in scope (stated by the image)
 
