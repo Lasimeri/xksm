@@ -38,6 +38,8 @@ Baseline: HEAD 1427799. Live infini.idx 193,645,024 B, 23,769,784 tokens, 174,32
       `1.15 us` per match (`567/1000` hits).
 
 ## 6. Ship
-- [x] Release (`32/32` PASS), ASan+UBSan (`7/7` PASS), TSan (`8/8` PASS, fixed `art_simd_detect`
+- [x] Release (`33/33` PASS incl. `optimizer` `74/74`), ASan+UBSan, TSan (fixed `art_simd_detect`
       `_Atomic` race), Clippy (`0` warnings), `xksm doctor` (`0 failed, 0 warnings`), installed
-      (`v0.9.0`), committed and tagged `v0.9.0`.
+      (`v0.9.0` + `bfbc426` real-time dynamic expansion: `art_infini_indexed_slots()` slot-delta
+      staleness prevents rebuild storms, automatic `v1 -> v2` SA-IS upgrade live at `188 MiB`,
+      non-destructive CoW copy `xksm login-build --realtime` verified `0.024 s` when current).

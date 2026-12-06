@@ -1,4 +1,4 @@
-//! xksm-tui: complete, self-sufficient 8-tab terminal control center for XKS-Memory
+//! xksm-tui: complete, self-sufficient 9-tab terminal control center for XKS-Memory
 //! (Rust std only: term.rs + termshim.c is the whole terminal layer, zero external crates).
 //! Views:
 //!   1 Sessions   - per-harness sessions and turns viewer, forget, export
@@ -8,11 +8,13 @@
 //!   5 Store      - health, SHA-256 + SHA3-512 verify, mirror rebuild, doctor, SQLite->Artichoke wizard
 //!   6 Backup     - ML-KEM-1024 + ChaCha20-Poly1305 backups, GitHub sync, export, keygen, restore/merge
 //!   7 Harnesses  - Claude Code, AGY, omp, Cursor detection, hook/MCP wiring, pause, doctor
-//!   8 Config     - interactive 17-field ~/.config/xks-memory/config.ini editor with auto-threads
+//!   8 Config     - interactive 20-field ~/.config/xks-memory/config.ini editor with auto-threads
+//!   9 Inspect    - embedded DTI-V 7-view Deep Token Inspector + Closed-Loop Opt & Recurrence Monitor
 //!
 //! Store resolution: argv[1], else $XKSM_STORE, else ROOT/.index/agents.art
 //! (with ROOT = $XKSM_HOME or ~/XKS-memories).
 mod config_ui;
+mod dti;
 mod ffi;
 mod store;
 mod term;
@@ -381,9 +383,10 @@ enum Tab {
     Backup,
     Harnesses,
     Config,
+    Inspect,
 }
 
-const TABS: [Tab; 8] = [
+const TABS: [Tab; 9] = [
     Tab::Sessions,
     Tab::Recall,
     Tab::Memories,
@@ -392,17 +395,19 @@ const TABS: [Tab; 8] = [
     Tab::Backup,
     Tab::Harnesses,
     Tab::Config,
+    Tab::Inspect,
 ];
 
-const TAB_NAMES: [&str; 8] = [
+const TAB_NAMES: [&str; 9] = [
     "1 Sess",
     "2 Recall",
     "3 Mems",
-    "4 Eng+Hook",
+    "4 Engine",
     "5 Store",
     "6 Backup",
     "7 Agents",
     "8 Config",
+    "9 Inspect",
 ];
 
 fn parse_tab_name(s: &str) -> Option<Tab> {
@@ -410,13 +415,14 @@ fn parse_tab_name(s: &str) -> Option<Tab> {
         "1" | "sessions" | "session" | "sess" => Some(Tab::Sessions),
         "2" | "recall" | "search" => Some(Tab::Recall),
         "3" | "memories" | "memory" | "mems" => Some(Tab::Memories),
-        "4" | "engine" | "embedding" | "semantic" | "9" | "hooks" | "hook" | "inject" | "telemetry" => {
+        "4" | "engine" | "embedding" | "semantic" | "hooks" | "hook" | "inject" | "telemetry" => {
             Some(Tab::Engine)
         }
         "5" | "store" | "health" => Some(Tab::Store),
         "6" | "backup" | "sync" | "cnsa" => Some(Tab::Backup),
         "7" | "harnesses" | "harness" | "agents" | "setup" => Some(Tab::Harnesses),
         "8" | "config" | "settings" => Some(Tab::Config),
+        "9" | "inspect" | "dti" | "dti-v" | "opt" | "optimizer" | "recurrence" | "flow" => Some(Tab::Inspect),
         _ => None,
     }
 }
@@ -656,6 +662,8 @@ struct App {
     saved_config: Config,
     config_path: String,
     config_state: Sel,
+    // Tab 9: embedded DTI-V 7-view Deep Token Inspector + Opt & Recurrence Monitor
+    dti: dti::DtiPanel,
     // detail, overlay, input, confirm, background job
     detail: Option<Memory>,
     detail_gone: bool, // deleted by another process while open
@@ -804,6 +812,7 @@ impl App {
         cfg_sel.select(Some(0));
         let mut hp_sel = Sel::default();
         hp_sel.select(Some(0));
+        let dti = dti::DtiPanel::load(Path::new(&st.path));
 
         let mut a = App {
             st,
@@ -863,6 +872,7 @@ impl App {
             config: cfg,
             config_path: Store::config_path(),
             config_state: cfg_sel,
+            dti,
             detail: None,
             detail_gone: false,
             detail_hash: None,
@@ -1777,7 +1787,7 @@ impl App {
         if !force && c == self.change {
             let tm = self.st.telemetry();
             let sig = (
-                tm.hook_inject_total,
+                tm.hook_inject_total.wrapping_add(tm.opt_events_total),
                 tm.scans_f16 + tm.scans_q4 + tm.scans_bin,
                 tm.ngram_embed_calls,
                 tm.recalls_total + tm.build_done + u64::from(tm.build_state),
@@ -1791,6 +1801,7 @@ impl App {
                 }
                 self.snap.telem = tm;
                 self.reload_hooks();
+                self.dti.refresh(Path::new(&self.st.path));
                 return true;
             }
             return false;
@@ -1804,6 +1815,11 @@ impl App {
         self.reload_backups();
         self.reload_harness_probes();
         self.reload_hooks();
+        if force {
+            self.dti.force_refresh(Path::new(&self.st.path));
+        } else {
+            self.dti.refresh(Path::new(&self.st.path));
+        }
         let selected = self
             .sess_state
             .selected()
@@ -2207,6 +2223,7 @@ fn draw(scr: &mut Screen, a: &mut App) {
         Tab::Backup => draw_backup(scr, a, mid),
         Tab::Harnesses => draw_harnesses(scr, a, mid),
         Tab::Config => draw_config(scr, a, mid),
+        Tab::Inspect => a.dti.draw(scr, mid),
     }
     let keys = if a.input != Input::None {
         "type, Left/Right/Home/End move, Backspace/Del/Ctrl-W/Ctrl-U edit, Enter accept, Esc cancel"
@@ -2233,6 +2250,7 @@ fn draw(scr: &mut Screen, a: &mut App) {
             },
             Tab::Harnesses => "Enter/w wire  a wire all  t test hook  u unwire  p pause  d doctor  ? help",
             Tab::Config => "Up/Down field  Left/Right or -/+ adjust  Enter edit  a auto-threads  r defaults  s save+apply  ? help",
+            Tab::Inspect => "Left/Right/v sub-view (1-7)  O Opt/Rec  F Flow  j/k sel  Enter dossier  [/] vec  f aug  h harness  Space pause  e export",
         }
     };
     let status_line = match &a.bg_job {
@@ -3866,17 +3884,18 @@ fn draw_confirm(scr: &mut Screen, msg: &str) {
 }
 
 const HELP: &[(&str, &str)] = &[
-    ("Views", "Tab / Shift-Tab or 1-8: Sessions, Recall, Memories, Eng+Hook, Store, Backup, Agents, Config"),
+    ("Views", "Tab / Shift-Tab or 1-9: Sessions, Recall, Memories, Engine, Store, Backup, Agents, Config, Inspect"),
     ("Move", "Up/Down or j/k, PgUp/PgDn, Home/End; Enter opens; Left or Esc goes back"),
     ("Global", "n add note   r/R reload   a/A live updates (200 ms poll)   h harness filter   q quit   ? help"),
     ("1 Sessions", "Enter turns/open   Left back   x forget session   e export markdown   h harness"),
     ("2 Recall", "/ query   E explain gates   m recall|words   s scope   t time   c cross-harness   o order"),
     ("3 Memories", "Enter open namespace/memory (SHA-256 + SHA3-512)   y copy in detail   i import   d delete"),
-    ("4 Eng+Hook", "Up/Down hook   Enter inspect   h filter   B build   U fold-in   Q Q4   N RAM/Disk   L lex   M sync   R rebuild"),
+    ("4 Engine", "Up/Down hook   Enter inspect   h filter   B build   U fold-in   Q Q4   N RAM/Disk   L lex   M sync   R rebuild"),
     ("5 Store", "V verify SHA-256+SHA3-512   W mirror rebuild   D xksm doctor   M SQLite->Artichoke wizard"),
     ("6 Backup", "Space/Left/Right page 1|2   b enc   B snap   D decrypt   I import   g GitHub   r/R restore   m merge   M sync-md"),
     ("7 Harnesses", "Enter/w wire selected harness   a wire all   t test   u unwire   p toggle pause   d xksm doctor"),
     ("8 Config", "Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply"),
+    ("9 Inspect", "Left/Right/v 7 DTI views (Live, Dossier, KV, Telem, Export, Flow, Opt/Rec)   O Opt/Rec   F Flow   f aug   h har   e exp"),
     ("Security", "100% local Artichoke store; ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512; mode 0600/0700 private"),
 ];
 
@@ -4040,7 +4059,7 @@ fn key(a: &mut App, k: Key) -> bool {
             let i = TABS.iter().position(|t| *t == a.tab).unwrap_or(0);
             a.tab = TABS[(i + TABS.len() - 1) % TABS.len()];
         }
-        Key::Char(ch @ '1'..='8') => a.tab = TABS[(ch as u8 - b'1') as usize],
+        Key::Char(ch @ '1'..='9') => a.tab = TABS[(ch as u8 - b'1') as usize],
         Key::Char('R') if !matches!(a.tab, Tab::Engine | Tab::Backup) => {
             a.sync(true);
             a.status = "reloaded".into();
@@ -4082,6 +4101,11 @@ fn key(a: &mut App, k: Key) -> bool {
             Tab::Backup => backup_key(a, k),
             Tab::Harnesses => harnesses_key(a, k),
             Tab::Config => config_key(a, k),
+            Tab::Inspect => {
+                if let Some(msg) = a.dti.handle_key(k, Path::new(&a.st.path)) {
+                    a.status = msg;
+                }
+            }
         },
     }
     true
@@ -5008,12 +5032,19 @@ fn main() {
     if let Some(tab_arg) = dump_tab {
         let Some(tab) = parse_tab_name(&tab_arg) else {
             eprintln!(
-                "xksm-tui: unknown tab `{tab_arg}` (use 1..8 or sessions|recall|search|memories|engine|embedding|store|backup|harnesses|config)"
+                "xksm-tui: unknown tab `{tab_arg}` (use 1..9 or sessions|recall|search|memories|engine|embedding|store|backup|harnesses|config|inspect|dti|opt|recurrence|flow)"
             );
             std::process::exit(2);
         };
         DETERMINISTIC.store(true, std::sync::atomic::Ordering::Relaxed);
         app.tab = tab;
+        if tab == Tab::Inspect {
+            match tab_arg.trim().to_ascii_lowercase().as_str() {
+                "opt" | "optimizer" | "recurrence" => app.dti.set_view(dti::render::View::OptLoop),
+                "flow" => app.dti.set_view(dti::render::View::TokenFlow),
+                _ => {}
+            }
+        }
         let mut scr = Screen::headless(size.0, size.1);
         draw(&mut scr, &mut app);
         scr.flush();
@@ -5151,14 +5182,18 @@ mod tests {
         assert_eq!(parse_tab_name("config"), Some(Tab::Config));
         assert_eq!(parse_tab_name("8"), Some(Tab::Config));
         assert_eq!(parse_tab_name("hooks"), Some(Tab::Engine));
-        assert_eq!(parse_tab_name("9"), Some(Tab::Engine));
+        assert_eq!(parse_tab_name("9"), Some(Tab::Inspect));
+        assert_eq!(parse_tab_name("inspect"), Some(Tab::Inspect));
+        assert_eq!(parse_tab_name("dti"), Some(Tab::Inspect));
+        assert_eq!(parse_tab_name("opt"), Some(Tab::Inspect));
+        assert_eq!(parse_tab_name("recurrence"), Some(Tab::Inspect));
         assert_eq!(parse_tab_name("bogus"), None);
     }
 
     #[test]
-    fn eight_tab_header_fits_80_columns() {
+    fn nine_tab_header_fits_80_columns() {
         let compact_len: usize = TAB_NAMES.iter().map(|s| s.len()).sum::<usize>() + (TAB_NAMES.len() - 1);
-        assert!(compact_len <= 78, "8-tab compact header {compact_len} exceeds 80-col inner width 78");
+        assert!(compact_len <= 78, "9-tab compact header {compact_len} exceeds 80-col inner width 78");
     }
 
     #[test]
@@ -5172,9 +5207,9 @@ mod tests {
             ('r', &[Tab::Backup, Tab::Config]),
             ('A', &[Tab::Harnesses, Tab::Config]),
             ('a', &[Tab::Harnesses, Tab::Config]),
-            ('h', &[Tab::Engine, Tab::Store, Tab::Backup, Tab::Harnesses, Tab::Config]),
+            ('h', &[Tab::Engine, Tab::Store, Tab::Backup, Tab::Harnesses, Tab::Config, Tab::Inspect]),
         ];
-        /* Every tab-local single-char keybind across all 8 unified tabs */
+        /* Every tab-local single-char keybind across all 9 unified tabs */
         let tab_keys: &[(Tab, &[char])] = &[
             (Tab::Sessions, &['x', 'e']),
             (Tab::Recall, &['/', 'E', 'o', 'm', 's', 't', 'c', 'd']),
@@ -5193,6 +5228,7 @@ mod tests {
             ),
             (Tab::Harnesses, &['w', 'W', 'a', 'A', 't', 'T', 'u', 'U', 'p', 'P', 'd', 'D']),
             (Tab::Config, &['-', '+', '=', 'a', 'A', 'r', 's', 'S']),
+            (Tab::Inspect, &['v', 'V', 'O', 'F', '[', ']', ' ', 'f', 'h', 'e']),
         ];
         for &(tab, locals) in tab_keys {
             for &ch in locals {

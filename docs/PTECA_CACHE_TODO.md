@@ -60,23 +60,34 @@ Priority order (user decision 2026-12-05 11:25): X.5 first, then X.1, X.2, X.3, 
 - [x] X.7 Telemetry + TUI tab 4: `infini_tail_*` and `pteca_kv_ledger_*` wired in `xksm_telemetry`
       and displayed in `tui/src/main.rs` Tab 4 (`0` Rust warnings, `cargo clippy -- -D warnings` clean).
 - [x] X.8 Tests: `tests/omp_ledger.mjs` replays `structuredClone` over 7 calls + restart +
-      compaction reset (CTest `omp_ledger` PASS); Release `32/32`, ASan+UBSan `7/7`, TSan `8/8`,
-      Clippy `0` warnings.
-- [ ] X.9 Merge/cleanup branch `pteca-live-cache` (kept untouched per user instruction; work lands
-      directly on `main`), install binaries.
+      compaction reset (CTest `omp_ledger` PASS); `tests/test_optimizer.c` verifies 5-signal
+      observable output-stream recurrence detection, strict safety gate (`REASSESS` cap without
+      completion/recovery proof, `INTERVENE` with validated recovery), and visibility boundaries
+      (`74/74` PASS); Release `33/33`, ASan+UBSan, TSan, Clippy `0` warnings.
+- [x] X.9 Land directly on `main` (branch `pteca-live-cache` left untouched per user instruction)
+      and install binaries via `tools/install.sh`.
 
-## dti-v (other session, Stage P)
+## dti-v integration & external Box 04 verification
 
-- [ ] D.1 Verify box 04 from outside: P_k identical, S_k frozen, R_k original on call k+1, tied
-      to provider cache counters (`tools/cachewatch.c`).
-- [ ] D.2 Decode the X.3 log and the X.4 event fields; check omp custom-message serialization is
-      byte-stable across calls (needed for X.1 to hold).
+- [x] D.0 Native `dti-v` integration into `xksm` + `xksm-tui`: all 6 original `dti-v` views
+      (Live Stream, Token Dossier + F16 Unpack, KV-Cache Audit, Telemetry & Slab Residency,
+      Redacted Export & Keybinds, Token Flow Before/After) plus View 7 (`Opt & Recurrence`)
+      integrated into `xksm-tui` Tab 9 `Inspect` (zero external crates, `0` Clippy warnings,
+      `45/45` Rust unit tests, `57/57` goldens + `11/11` regressions), plus `xksm ledger-check`
+      CLI verifying `.ledger` SHA-256 chain integrity and zero plaintext.
+- [ ] D.1 Verify box 04 from outside against provider wire counters: P_k identical, S_k frozen,
+      R_k original on call k+1, tied to remote provider `cache_read_input_tokens`
+      (`dti-v/tools/cachewatch.c`; SHM alone cannot observe remote provider KV cache state).
+- [x] D.2 Decode the X.3 `.ledger` log (`xksm ledger-check`) and X.4 Hook Event v4 fields
+      (`tui/src/dti/artichoke_ro.rs` decodes v2/v3/v4 SHM + 21 `opt_*` telemetry counters).
 - [ ] D.3 Evidence run on omp-gpu with X.1 active (P.12); alert only on injection-caused breaks.
 
 ## Not in scope (stated by the image)
 
 Decode-time injection: no standard client hook mutates active decoding, so model-visible feedback
-stays at request boundaries unless a provider exposes decode-time control.
+stays at request boundaries unless a provider exposes decode-time control. Likewise, PTECA
+output-stream recurrence detection sees the observable API stream only; it cannot recover
+already-billed tokens or inspect opaque private provider reasoning.
 
 ## Per-token n-gram memory injection (user direction 2026-12-05 11:35; supersedes X.5b)
 
@@ -87,12 +98,17 @@ harness and provider; no provider- or model-specific tokenizers.
       skip without truncation, current session exclusion, heap-grown unbounded token ring,
       `XKSM_PTOK_MIN_K=3`, `XKSM_PTOK_MAX_OCC=8`, FNV-1a 64 body dedup, and calibrated `d1` gate.
 - [x] T.2 Generation side: `Stop`, `PostGen` (omp, AGY, Claude Code), and `TurnEnd` collect
-      matches into `<harness>:ptok_pending:<session>`.
+      matches into `<harness>:ptok_pending:<session>` and record non-blocking `PostGen`
+      recurrence telemetry.
 - [x] T.3 Pre-hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreTurn`, AGY `PreInvocation`)
       emit pending + turn matches as one appended block and clear pending once injected.
-- [x] T.4 `xksm stream [--harness H] [--session S]`: stdin -> one JSON line per committed token
-      (`cli/harness.c` `xksm_cli_stream`, verified in `tests/cli_harness.sh`).
-- [x] T.5 Tests (`tests/cli_harness.sh` 158/158): complete-memory injection, n-gram labels, budget
-      skip without truncation, Stop->prompt pending carry-over, `XKSM_PTOK_MIN_K`, `XKSM_PTOK_MAX_OCC`,
-      body dedup, `xksm stream`, `.ledger` hash log; Release `32/32`, ASan `7/7`, TSan `8/8`.
-- [ ] T.6 Install, measure live hook latency, notify `dti-v` session of install time.
+- [x] T.4 `xksm stream [--harness H] [--session S] [--recurrence]`: stdin -> one JSON line per
+      committed token plus optional 5-signal recurrence report (`cli/harness.c`, `tests/cli_harness.sh`).
+- [x] T.5 Tests (`tests/cli_harness.sh` 168/168, `tests/test_optimizer.c` 74/74): complete-memory
+      injection, n-gram labels, budget skip without truncation, Stop->prompt pending carry-over,
+      `XKSM_PTOK_MIN_K`, `XKSM_PTOK_MAX_OCC`, body dedup, `xksm stream --recurrence`, `xksm compress`,
+      `xksm condense`, `xksm budget`, `xksm recurrence`, `xksm ledger-check`; Release `33/33`,
+      ASan+UBSan, TSan.
+- [x] T.6 Install and measure live hook latency (3-round interleaved `benchmarks/out/cache_tier_baseline.txt`,
+      15 calls/tier on 178,010-memory copy: `4 GiB` mean `100.00 ms`, p50 `97.35 ms`, p95 `117.58 ms`;
+      `16 GiB` mean `97.12 ms`, p50 `93.68 ms`, p95 `134.12 ms`).

@@ -230,6 +230,7 @@ pub struct Telemetry {
     pub pteca_kv_ledger_reused: u64,
     pub pteca_kv_ledger_new: u64,
     pub pteca_kv_ledger_bytes: u64,
+    pub opt_events_total: u64,
 }
 
 #[derive(Clone, Default)]
@@ -902,6 +903,16 @@ impl Store {
             pteca_kv_ledger_reused: raw.pteca_kv_ledger_reused,
             pteca_kv_ledger_new: raw.pteca_kv_ledger_new,
             pteca_kv_ledger_bytes: raw.pteca_kv_ledger_bytes,
+            opt_events_total: raw.opt_compress_calls
+                .saturating_add(raw.opt_obs_calls)
+                .saturating_add(raw.opt_prefetch_staged)
+                .saturating_add(raw.opt_budget_low)
+                .saturating_add(raw.opt_budget_med)
+                .saturating_add(raw.opt_budget_high)
+                .saturating_add(raw.opt_rec_continue)
+                .saturating_add(raw.opt_rec_warn)
+                .saturating_add(raw.opt_rec_reassess)
+                .saturating_add(raw.opt_rec_intervene),
         }
     }
 

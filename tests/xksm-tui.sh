@@ -174,17 +174,18 @@ EOF
     grep -q 'CNSA2-ENC' "$w/snap/after-enc.txt" || return 1
 }
 
-# 6. --dump-tab supports all 8 unified tabs (including legacy 'hooks' alias -> Tab 4)
+# 6. --dump-tab supports all 9 unified tabs (including aliases hooks, inspect, dti, opt, recurrence, flow)
 reg_dump_tab() {
     w=$D/reg_dumptab
     [ -d "$w" ] && find "$w" -depth -delete
     mkdir -p "$w/xdg"
     (cd "$w" && sh "$G/fixture.sh" "$XKSM_CLI" fixture.art) || return 1
-    for tab in sessions recall search memories engine embedding store backup harnesses config hooks; do
+    for tab in sessions recall search memories engine embedding store backup harnesses config hooks inspect dti opt recurrence flow; do
         XDG_CONFIG_HOME="$w/xdg" XKSM_CONFIG="$w/xdg/xks-memory/config.ini" \
             LC_ALL=C.UTF-8 "$T" --dump-tab "$tab" --size 120x28 "$w/fixture.art" > "$w/dump-$tab.txt" || return 1
         grep -q '1 Sess' "$w/dump-$tab.txt" || return 1
-        grep -q '4 Eng+Hook' "$w/dump-$tab.txt" || return 1
+        grep -q '4 Engine' "$w/dump-$tab.txt" || return 1
+        grep -q '9 Inspect' "$w/dump-$tab.txt" || return 1
     done
     grep -q 'L3 Hot Q4' "$w/dump-engine.txt" || return 1
     grep -q 'L3 Hot Q4' "$w/dump-embedding.txt" || return 1
@@ -192,6 +193,11 @@ reg_dump_tab() {
     grep -q 'Query' "$w/dump-search.txt" || return 1
     grep -q 'config.ini Fields (20 parameters)' "$w/dump-config.txt" || return 1
     grep -q 'Live Hook Monitor' "$w/dump-hooks.txt" || return 1
+    grep -q 'LIVE TOKEN & CONTEXT AUGMENTATION STREAM' "$w/dump-inspect.txt" || return 1
+    grep -q 'LIVE TOKEN & CONTEXT AUGMENTATION STREAM' "$w/dump-dti.txt" || return 1
+    grep -q 'PTECA OBSERVABLE OUTPUT-STREAM RECURRENCE' "$w/dump-opt.txt" || return 1
+    grep -q 'SAFETY GATE:' "$w/dump-recurrence.txt" || return 1
+    grep -q 'BEFORE AUGMENTATION' "$w/dump-flow.txt" || return 1
 }
 
 # 7. Tab 2 explain overlay + Tab 4 lex.inv rebuild & artichoke bench + Tab 5 mirror & doctor

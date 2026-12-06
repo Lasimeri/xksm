@@ -3330,6 +3330,10 @@ static void hook_agy(const hctx *h, const hook_in *hi, const char *ev, const cha
             }
             record_hook_telemetry(h->x, h->harness, "PostGen", sid, gtxt, ngr.count, NULL, t_g0,
                                   &pre_t);
+            {
+                xksm_recurrence_report rr = {0};
+                (void)xksm_analyze_recurrence(h->x, gtxt, glen, NULL, 0, 0, &rr);
+            }
             xksm_ngram_free(&ngr);
             maintain(h->x, 0);
         }
@@ -3494,6 +3498,10 @@ static void hook_claude_or_cursor(const hctx *h, const hook_in *hi, const char *
             }
             record_hook_telemetry(h->x, h->harness, "PostGen", sid, gtxt, ngr.count, NULL, t_g0,
                                   &pre_t);
+            {
+                xksm_recurrence_report rr = {0};
+                (void)xksm_analyze_recurrence(h->x, gtxt, glen, NULL, 0, 0, &rr);
+            }
             xksm_ngram_free(&ngr);
             maintain(h->x, 0);
         }
@@ -3614,6 +3622,9 @@ int xksm_cli_stream(int argc, char **argv)
 {
     const char *har = opt(argc, argv, "--harness");
     const char *sid = opt(argc, argv, "--session");
+    int emit_rec = has_flag(argc, argv, "--recurrence");
+    int has_comp = has_flag(argc, argv, "--completion");
+    int has_recv = has_flag(argc, argv, "--recovery");
     xksm *x = open_store();
     if (!x)
         return 1;
@@ -3635,6 +3646,20 @@ int xksm_cli_stream(int argc, char **argv)
     while ((nread = fread(chunk, 1u, sizeof chunk, stdin)) > 0u)
         (void)xksm_stream_feed(s, chunk, nread, stream_cli_cb, NULL);
     (void)xksm_stream_finish(s, stream_cli_cb, NULL);
+    size_t staged = xksm_stream_prefetch_stage(s);
+    if (emit_rec) {
+        xksm_recurrence_report rr = {0};
+        xksm_stream_check_recurrence(s, has_comp, has_recv, &rr);
+        static const char *const vnames[] = {"CONTINUE", "WARN", "REASSESS", "INTERVENE"};
+        const char *vn = ((unsigned)rr.verdict < 4u) ? vnames[rr.verdict] : "UNKNOWN";
+        printf("{\"type\":\"recurrence_summary\",\"verdict\":\"%s\",\"signals_fired\":%u,"
+               "\"longest_repeat_len\":%u,\"span_sem_sim\":%.4f,\"repeated_tool_calls\":%u,"
+               "\"disproven_hits\":%u,\"stagnant_spans\":%u,\"safety_gate_blocked\":%s,"
+               "\"prefetch_staged\":%zu,\"action\":\"%s\",\"visibility\":\"%s\"}\n",
+               vn, rr.signals_fired, rr.longest_repeat_len, (double)rr.span_sem_sim,
+               rr.repeated_tool_calls, rr.disproven_hits, rr.stagnant_spans,
+               rr.safety_gate_blocked ? "true" : "false", staged, rr.action, rr.visibility_note);
+    }
     xksm_stream_close(s);
     xksm_close(x);
     return 0;
@@ -8485,4 +8510,575 @@ int xksm_cli_setup(int argc, char **argv)
         }
     }
     return rc;
+}
+
+/* ---- Closed-Loop Optimization, PTECA Recurrence & Ledger Audit CLI commands ------------- */
+
+static const char *rec_verdict_name(xksm_recurrence_verdict v)
+{
+    switch (v) {
+    case XKSM_REC_CONTINUE: return "CONTINUE";
+    case XKSM_REC_WARN: return "WARN";
+    case XKSM_REC_REASSESS: return "REASSESS";
+    case XKSM_REC_INTERVENE: return "INTERVENE";
+    default: return "UNKNOWN";
+    }
+}
+
+static const char *budget_tier_name(xksm_budget_tier t)
+{
+    switch (t) {
+    case XKSM_BUDGET_LOW: return "LOW";
+    case XKSM_BUDGET_MEDIUM: return "MEDIUM";
+    case XKSM_BUDGET_HIGH: return "HIGH";
+    default: return "UNKNOWN";
+    }
+}
+
+int xksm_cli_compress(int argc, char **argv)
+{
+    const char *query = opt(argc, argv, "--query");
+    const char *ratio_s = opt(argc, argv, "--ratio");
+    const char *act_ctx = opt(argc, argv, "--active-ctx");
+    int as_json = has_flag(argc, argv, "--json");
+
+    buf text = {0};
+    for (int i = 0; i < argc; ++i) {
+        if ((!strcmp(argv[i], "--query") || !strcmp(argv[i], "--ratio") ||
+             !strcmp(argv[i], "--active-ctx")) && i + 1 < argc) {
+            ++i;
+            continue;
+        }
+        if (!strcmp(argv[i], "--json"))
+            continue;
+        if (text.n)
+            bputs(&text, " ");
+        bputs(&text, argv[i]);
+    }
+    if (!text.n && !read_all(stdin, &text)) {
+        free(text.p);
+        return 1;
+    }
+    xksm *x = open_store();
+    if (!x) {
+        free(text.p);
+        return 1;
+    }
+    xksm_compress_opts co = {0};
+    if (ratio_s)
+        co.target_ratio = strtod(ratio_s, NULL);
+    if (act_ctx) {
+        co.active_ctx = act_ctx;
+        co.active_ctx_len = strlen(act_ctx);
+    }
+    xksm_compress_result cr = {0};
+    xksm_status st = xksm_compress_context(x, query ? query : "", bs(&text), text.n, &co, &cr);
+    free(text.p);
+    if (st != XKSM_OK) {
+        fprintf(stderr, "xksm compress: %s\n", xksm_errmsg(x));
+        xksm_close(x);
+        return 1;
+    }
+    if (as_json) {
+        buf j = {0};
+        bputs(&j, "{\"orig_tokens\":");
+        char nb[128];
+        snprintf(nb, sizeof nb, "%zu,\"kept_tokens\":%zu,\"protected_tokens\":%zu,"
+                 "\"redundant_dropped\":%zu,\"compression_ratio\":%.4f,\"mean_surprisal\":%.4f,"
+                 "\"text\":\"",
+                 cr.orig_tokens, cr.kept_tokens, cr.protected_tokens, cr.redundant_dropped,
+                 cr.compression_ratio, cr.mean_surprisal);
+        bputs(&j, nb);
+        bjson(&j, cr.text ? cr.text : "", cr.text_len);
+        bputs(&j, "\"}\n");
+        fwrite(j.p, 1u, j.n, stdout);
+        free(j.p);
+    } else {
+        fprintf(stderr, "compress: %zu -> %zu tokens (%.2fx, protected=%zu, redundant_dropped=%zu, "
+                        "mean_surprisal=%.2f bits)\n",
+                cr.orig_tokens, cr.kept_tokens, cr.compression_ratio, cr.protected_tokens,
+                cr.redundant_dropped, cr.mean_surprisal);
+        if (cr.text && cr.text_len)
+            fwrite(cr.text, 1u, cr.text_len, stdout);
+        fputc('\n', stdout);
+    }
+    xksm_compress_free(&cr);
+    xksm_close(x);
+    return 0;
+}
+
+int xksm_cli_condense(int argc, char **argv)
+{
+    const char *tool = opt(argc, argv, "--tool");
+    const char *ec_s = opt(argc, argv, "--exit-code");
+    const char *ns = opt(argc, argv, "--ns");
+    int no_store = has_flag(argc, argv, "--no-store");
+    int as_json = has_flag(argc, argv, "--json");
+
+    buf raw = {0};
+    if (!read_all(stdin, &raw)) {
+        free(raw.p);
+        return 1;
+    }
+    xksm *x = open_store();
+    if (!x) {
+        free(raw.p);
+        return 1;
+    }
+    xksm_condense_opts co = {0};
+    co.tool_name = tool ? tool : "tool";
+    co.ns = ns;
+    co.exit_code = ec_s ? atoi(ec_s) : -1;
+    co.store_full = no_store ? 0 : 1;
+    xksm_condense_result cr = {0};
+    xksm_status st = xksm_condense_observation(x, bs(&raw), raw.n, &co, &cr);
+    free(raw.p);
+    if (st != XKSM_OK) {
+        fprintf(stderr, "xksm condense: %s\n", xksm_errmsg(x));
+        xksm_close(x);
+        return 1;
+    }
+    if (as_json) {
+        buf j = {0};
+        char nb[256];
+        snprintf(nb, sizeof nb,
+                 "{\"full_mem_id\":%lld,\"orig_bytes\":%zu,\"orig_tokens\":%zu,"
+                 "\"condensed_tokens\":%zu,\"unique_errors\":%u,\"unique_warnings\":%u,"
+                 "\"reduction_pct\":%.2f,\"digest\":\"",
+                 (long long)cr.full_mem_id, cr.orig_bytes, cr.orig_tokens, cr.condensed_tokens,
+                 cr.unique_errors, cr.unique_warnings, cr.reduction_pct);
+        bputs(&j, nb);
+        bjson(&j, cr.digest ? cr.digest : "", cr.digest_len);
+        bputs(&j, "\"}\n");
+        fwrite(j.p, 1u, j.n, stdout);
+        free(j.p);
+    } else {
+        fprintf(stderr, "condense: %zu -> %zu tokens (%.1f%% reduction, errors=%u, warnings=%u, "
+                        "mem_id=%lld)\n",
+                cr.orig_tokens, cr.condensed_tokens, cr.reduction_pct, cr.unique_errors,
+                cr.unique_warnings, (long long)cr.full_mem_id);
+        if (cr.digest && cr.digest_len)
+            fwrite(cr.digest, 1u, cr.digest_len, stdout);
+    }
+    xksm_condense_free(&cr);
+    xksm_close(x);
+    return 0;
+}
+
+int xksm_cli_budget(int argc, char **argv)
+{
+    const char *tau_s = opt(argc, argv, "--tau");
+    const char *ret_s = opt(argc, argv, "--retries");
+    const char *d1_path = opt(argc, argv, "--d1-model");
+    const char *ns = opt(argc, argv, "--ns");
+    int as_json = has_flag(argc, argv, "--json");
+
+    buf q = {0};
+    for (int i = 0; i < argc; ++i) {
+        if ((!strcmp(argv[i], "--tau") || !strcmp(argv[i], "--retries") ||
+             !strcmp(argv[i], "--d1-model") || !strcmp(argv[i], "--ns")) && i + 1 < argc) {
+            ++i;
+            continue;
+        }
+        if (!strcmp(argv[i], "--json"))
+            continue;
+        if (q.n)
+            bputs(&q, " ");
+        bputs(&q, argv[i]);
+    }
+    if (!q.n) {
+        fprintf(stderr, "usage: xksm budget [--tau 0.80] [--retries N] [--d1-model PATH] "
+                        "[--json] <QUERY...>\n");
+        free(q.p);
+        return 2;
+    }
+    xksm *x = open_store();
+    if (!x) {
+        free(q.p);
+        return 1;
+    }
+    xksm_budget_opts bo = {0};
+    if (tau_s)
+        bo.tau = strtod(tau_s, NULL);
+    if (ret_s)
+        bo.prior_retries = (uint32_t)strtoul(ret_s, NULL, 10);
+    bo.d1_model = d1_path;
+    bo.ns = ns;
+    xksm_budget_result br = {0};
+    xksm_status st = xksm_estimate_budget(x, bs(&q), &bo, &br);
+    free(q.p);
+    if (st != XKSM_OK) {
+        fprintf(stderr, "xksm budget: %s\n", xksm_errmsg(x));
+        xksm_close(x);
+        return 1;
+    }
+    if (as_json) {
+        buf j = {0};
+        char nb[320];
+        snprintf(nb, sizeof nb,
+                 "{\"tier\":\"%s\",\"token_budget\":%u,\"p_success\":[%.4f,%.4f,%.4f],"
+                 "\"complexity\":%.4f,\"mean_surprisal\":%.4f,\"reuse_mem_id\":%lld,"
+                 "\"reuse_cos\":%.4f,\"used_d1\":%s,\"escalated\":%s,\"reason\":\"",
+                 budget_tier_name(br.tier), br.token_budget, br.p_success[0], br.p_success[1],
+                 br.p_success[2], br.complexity_score, br.mean_surprisal,
+                 (long long)br.reuse_mem_id, br.reuse_cos, br.used_d1 ? "true" : "false",
+                 br.escalated ? "true" : "false");
+        bputs(&j, nb);
+        bjson(&j, br.reason, strlen(br.reason));
+        bputs(&j, "\"}\n");
+        fwrite(j.p, 1u, j.n, stdout);
+        free(j.p);
+    } else {
+        printf("tier=%s budget=%u tokens  P(success)=[LOW %.3f, MED %.3f, HIGH %.3f]\n"
+               "complexity=%.3f  surprisal=%.2f bits  reuse_mem=%lld (cos=%.3f)  d1=%s  escalated=%s\n"
+               "reason: %s\n",
+               budget_tier_name(br.tier), br.token_budget, br.p_success[0], br.p_success[1],
+               br.p_success[2], br.complexity_score, br.mean_surprisal,
+               (long long)br.reuse_mem_id, br.reuse_cos, br.used_d1 ? "yes" : "no",
+               br.escalated ? "yes" : "no", br.reason);
+    }
+    xksm_close(x);
+    return 0;
+}
+
+int xksm_cli_recurrence(int argc, char **argv)
+{
+    int has_comp = has_flag(argc, argv, "--completion");
+    int has_recv = has_flag(argc, argv, "--recovery");
+    int as_json = has_flag(argc, argv, "--json");
+    const char *failed = opt(argc, argv, "--failed");
+
+    buf text = {0};
+    if (!read_all(stdin, &text)) {
+        free(text.p);
+        return 1;
+    }
+    xksm *x = open_store();
+    if (!x) {
+        free(text.p);
+        return 1;
+    }
+    xksm_recurrence_report rr = {0};
+    xksm_status st = xksm_analyze_recurrence(x, bs(&text), text.n, failed, has_comp, has_recv, &rr);
+    free(text.p);
+    if (st != XKSM_OK) {
+        fprintf(stderr, "xksm recurrence: %s\n", xksm_errmsg(x));
+        xksm_close(x);
+        return 1;
+    }
+    if (as_json) {
+        buf j = {0};
+        char nb[256];
+        snprintf(nb, sizeof nb,
+                 "{\"verdict\":\"%s\",\"signals_fired\":%u,\"longest_repeat_len\":%u,"
+                 "\"span_sem_sim\":%.4f,\"repeated_tool_calls\":%u,\"disproven_hits\":%u,"
+                 "\"stagnant_spans\":%u,\"safety_gate_blocked\":%s,\"action\":\"",
+                 rec_verdict_name(rr.verdict), rr.signals_fired, rr.longest_repeat_len,
+                 (double)rr.span_sem_sim, rr.repeated_tool_calls, rr.disproven_hits,
+                 rr.stagnant_spans, rr.safety_gate_blocked ? "true" : "false");
+        bputs(&j, nb);
+        bjson(&j, rr.action, strlen(rr.action));
+        bputs(&j, "\",\"visibility\":\"");
+        bjson(&j, rr.visibility_note, strlen(rr.visibility_note));
+        bputs(&j, "\"}\n");
+        fwrite(j.p, 1u, j.n, stdout);
+        free(j.p);
+    } else {
+        printf("verdict=%s  signals=%u/5  safety_gate_blocked=%s\n"
+               "  [1] longest_repeat_len=%u  [2] span_sem_sim=%.4f  [3] repeated_tool_calls=%u\n"
+               "  [4] disproven_hits=%u      [5] stagnant_spans=%u\n"
+               "  action: %s\n  visibility: %s\n",
+               rec_verdict_name(rr.verdict), rr.signals_fired,
+               rr.safety_gate_blocked ? "yes" : "no", rr.longest_repeat_len,
+               (double)rr.span_sem_sim, rr.repeated_tool_calls, rr.disproven_hits,
+               rr.stagnant_spans, rr.action, rr.visibility_note);
+    }
+    xksm_close(x);
+    return 0;
+}
+
+/* ---- xksm ledger-check (ported from dti-v/tools/ledgercheck.c using xksm_sha256_digest) - */
+#define LC_MAXM 4096
+#define LC_MAXB 1024
+
+typedef struct lc_blk {
+    long pos, len;
+    char sha[65];
+    int fresh;
+} lc_blk;
+
+typedef struct lc_rec {
+    long call, n, nb;
+    int claim_prefix, has_claim, has_chain, plaintext_leak;
+    char chain[65];
+    char (*m)[65];
+    lc_blk *b;
+} lc_rec;
+
+static int lc_hexval(char c)
+{
+    return (c <= '9') ? (c - '0') : (c - 'a' + 10);
+}
+
+static int lc_chain_ok(const lc_rec *r)
+{
+    size_t nbytes = (size_t)(r->n > 0 ? r->n : 1) * 32u;
+    uint8_t *bufp = malloc(nbytes);
+    if (!bufp)
+        return 0;
+    for (long i = 0; i < r->n; ++i) {
+        for (int j = 0; j < 32; ++j)
+            bufp[(size_t)i * 32u + (size_t)j] =
+                (uint8_t)((lc_hexval(r->m[i][2 * j]) << 4) | lc_hexval(r->m[i][2 * j + 1]));
+    }
+    uint8_t d[32];
+    xksm_sha256_digest(bufp, (size_t)r->n * 32u, d);
+    free(bufp);
+    char hx[65];
+    for (int j = 0; j < 32; ++j)
+        snprintf(hx + 2 * j, 3u, "%02x", d[j]);
+    return !strcmp(hx, r->chain);
+}
+
+static long lc_num(const char *s, const char *k)
+{
+    const char *p = strstr(s, k);
+    if (!p)
+        return -1;
+    p += strlen(k);
+    return (*p == '-' || (*p >= '0' && *p <= '9')) ? strtol(p, NULL, 10) : -1;
+}
+
+static int lc_boolv(const char *s, const char *k)
+{
+    const char *p = strstr(s, k);
+    if (!p)
+        return -1;
+    p += strlen(k);
+    return !strncmp(p, "true", 4) ? 1 : !strncmp(p, "false", 5) ? 0 : -1;
+}
+
+static int lc_hex64(const char *p, char *out)
+{
+    for (int i = 0; i < 64; ++i) {
+        char c = p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+            return 0;
+        out[i] = c;
+    }
+    out[64] = '\0';
+    return p[64] == '"';
+}
+
+static int lc_parse(const char *s, lc_rec *r)
+{
+    r->call = lc_num(s, "\"call\":");
+    r->n = 0;
+    r->nb = 0;
+    r->plaintext_leak = (strstr(s, "\"content\":") != NULL || strstr(s, "\"text\":") != NULL ||
+                         strstr(s, "\"prompt\":") != NULL);
+    int c = lc_boolv(s, "\"prev_is_prefix\":");
+    r->has_claim = c >= 0;
+    r->claim_prefix = c == 1;
+    const char *p = strstr(s, "\"msg_sha256\":[");
+    if (!p || r->call < 0)
+        return 0;
+    p += 14;
+    while (*p == '"') {
+        if (r->n >= LC_MAXM || !lc_hex64(p + 1, r->m[r->n]))
+            return 0;
+        r->n++;
+        p += 66;
+        if (*p == ',')
+            p++;
+    }
+    if (*p != ']' || lc_num(s, "\"n_msgs\":") != r->n)
+        return 0;
+    const char *cs = strstr(s, "\"chain_sha256\":\"");
+    r->has_chain = cs != NULL && lc_hex64(cs + 16, r->chain);
+    const char *q = strstr(s, "\"injected\":[");
+    if (!q)
+        return 0;
+    q += 12;
+    while (*q == '{') {
+        const char *e = strchr(q, '}');
+        if (!e || r->nb >= LC_MAXB)
+            return 0;
+        char tmp[512];
+        size_t L = (size_t)(e - q + 1);
+        if (L >= sizeof tmp)
+            return 0;
+        memcpy(tmp, q, L);
+        tmp[L] = '\0';
+        lc_blk *b = &r->b[r->nb];
+        const char *h = strstr(tmp, "\"sha256\":\"");
+        b->pos = lc_num(tmp, "\"pos\":");
+        b->len = lc_num(tmp, "\"len\":");
+        b->fresh = lc_boolv(tmp, "\"fresh\":") == 1;
+        if (!h || !lc_hex64(h + 10, b->sha) || b->pos < 0 || b->len < 0)
+            return 0;
+        r->nb++;
+        q = e + 1;
+        if (*q == ',')
+            q++;
+    }
+    return *q == ']';
+}
+
+static int lc_audit_file(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "ledger-check: cannot open %s\n", path);
+        return 1;
+    }
+    lc_rec a = {0}, z = {0};
+    a.m = malloc(sizeof(char[65]) * LC_MAXM);
+    a.b = malloc(sizeof(lc_blk) * LC_MAXB);
+    z.m = malloc(sizeof(char[65]) * LC_MAXM);
+    z.b = malloc(sizeof(lc_blk) * LC_MAXB);
+    if (!a.m || !a.b || !z.m || !z.b) {
+        free(a.m); free(a.b); free(z.m); free(z.b);
+        fclose(f);
+        return 1;
+    }
+    lc_rec *cur = &a, *prev = &z;
+    char *lnbuf = NULL;
+    size_t cap = 0;
+    long lines = 0, calls = 0, bad = 0, ok = 0, broke = 0, resets = 0, claim_wrong = 0;
+    long blk_moved = 0, fresh_bad = 0, multi_new = 0, have_prev = 0;
+    long chain_bad = 0, chain_missing = 0, leaks = 0;
+    while (getline(&lnbuf, &cap, f) > 0) {
+        lines++;
+        if (!lc_parse(lnbuf, cur)) {
+            bad++;
+            continue;
+        }
+        calls++;
+        if (cur->plaintext_leak)
+            leaks++;
+        if (!cur->has_chain)
+            chain_missing++;
+        else if (!lc_chain_ok(cur)) {
+            chain_bad++;
+            printf("  call %ld: chain_sha256 MISMATCH\n", cur->call);
+        }
+        if (have_prev) {
+            int pref = cur->n >= prev->n;
+            for (long i = 0; pref && i < prev->n; ++i)
+                pref = !strcmp(cur->m[i], prev->m[i]);
+            if (cur->has_claim && cur->claim_prefix != pref)
+                claim_wrong++;
+            if (pref)
+                ok++;
+            else if (cur->n < prev->n)
+                resets++;
+            else {
+                broke++;
+                printf("  call %ld: PREFIX BREAK (n %ld -> %ld)\n", cur->call, prev->n, cur->n);
+            }
+            if (pref) {
+                for (long i = 0; i < prev->nb; ++i) {
+                    int found = 0;
+                    for (long j = 0; j < cur->nb && !found; ++j)
+                        found = cur->b[j].pos == prev->b[i].pos && cur->b[j].len == prev->b[i].len &&
+                                !strcmp(cur->b[j].sha, prev->b[i].sha);
+                    if (!found) {
+                        blk_moved++;
+                        printf("  call %ld: block pos %ld from call %ld missing/changed\n",
+                               cur->call, prev->b[i].pos, prev->call);
+                    }
+                }
+                if (cur->nb - prev->nb > 1)
+                    multi_new++;
+            }
+        }
+        for (long j = 0; j + 1 < cur->nb; ++j)
+            if (cur->b[j].fresh)
+                fresh_bad++;
+        lc_rec *t = prev;
+        prev = cur;
+        cur = t;
+        have_prev = 1;
+    }
+    free(lnbuf);
+    fclose(f);
+    free(a.m); free(a.b); free(z.m); free(z.b);
+    int failed = (broke || blk_moved || claim_wrong || fresh_bad || chain_bad || chain_missing ||
+                  leaks);
+    printf("%s\n"
+           "  lines %ld = calls %ld + unparsed %ld (%s)\n"
+           "  pairs %ld: prefix OK %ld | BREAK %ld | reset %ld | claim_wrong %ld\n"
+           "  blocks moved %ld | non-last fresh %ld | multi-new %ld | plaintext_leaks %ld\n"
+           "  chain_sha256 verified %ld | MISMATCH %ld | missing %ld\n"
+           "  VERDICT: %s\n",
+           path, lines, calls, bad, lines == calls + bad ? "control OK" : "CONTROL MISMATCH",
+           calls > 0 ? calls - 1 : 0, ok, broke, resets, claim_wrong, blk_moved, fresh_bad,
+           multi_new, leaks, calls - chain_bad - chain_missing, chain_bad, chain_missing,
+           calls == 0 ? "UNDECIDED (no parsable calls)" : (failed ? "FAIL" : "PASS"));
+    return failed ? 1 : 0;
+}
+
+static int lc_walk_dir(const char *dir, int *n_files, int *n_fail)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.')
+            continue;
+        char sub[4300];
+        int n = snprintf(sub, sizeof sub, "%s/%s", dir, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof sub)
+            continue;
+        struct stat sb;
+        if (stat(sub, &sb) != 0)
+            continue;
+        if (S_ISDIR(sb.st_mode)) {
+            lc_walk_dir(sub, n_files, n_fail);
+        } else if (S_ISREG(sb.st_mode)) {
+            size_t nl = strlen(e->d_name);
+            if (nl > 6 && !strcmp(e->d_name + nl - 6, ".jsonl")) {
+                (*n_files)++;
+                if (lc_audit_file(sub) != 0)
+                    (*n_fail)++;
+            }
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+int xksm_cli_ledger_check(int argc, char **argv)
+{
+    int n_files = 0, n_fail = 0;
+    if (argc == 0) {
+        char root[4096], ldir[4200];
+        if (!root_path(root, sizeof root)) {
+            fprintf(stderr, "ledger-check: cannot resolve XKSM_HOME\n");
+            return 1;
+        }
+        snprintf(ldir, sizeof ldir, "%s/.ledger", root);
+        lc_walk_dir(ldir, &n_files, &n_fail);
+        if (n_files == 0)
+            printf("ledger-check: no .jsonl ledgers found under %s\n", ldir);
+        return n_fail ? 1 : 0;
+    }
+    for (int i = 0; i < argc; ++i) {
+        struct stat sb;
+        if (stat(argv[i], &sb) != 0) {
+            fprintf(stderr, "ledger-check: %s not found\n", argv[i]);
+            n_fail++;
+            continue;
+        }
+        if (S_ISDIR(sb.st_mode)) {
+            lc_walk_dir(argv[i], &n_files, &n_fail);
+        } else {
+            n_files++;
+            if (lc_audit_file(argv[i]) != 0)
+                n_fail++;
+        }
+    }
+    return n_fail ? 1 : 0;
 }

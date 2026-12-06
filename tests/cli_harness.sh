@@ -563,5 +563,29 @@ check "login-build --realtime exits 0" 0 $?
 check "login-build --realtime writes infini.idx in place" 1 "$( [ -s "$XKSM_STORE/infini.idx" ] && echo 1 || echo 0 )"
 check "login-build --realtime writes lex.inv in place" 1 "$( [ -s "$XKSM_STORE/lex.inv" ] && echo 1 || echo 0 )"
 
+# Closed-loop optimizer, PTECA recurrence & ledger-check CLI subcommands
+cmp_out=$(printf 'redundant filler status update redundant filler status update CRITICAL do NOT drop port 4096 at src/engine.c:184 redundant filler status update' | "$X" compress --query 'port 4096 src/engine.c:184' --ratio 0.45 --json)
+check "xksm compress --json returns compression_ratio and preserves NOT" 1 "$(printf '%s' "$cmp_out" | grep -c '"compression_ratio":.*NOT')"
+cnd_out=$(printf 'compiling mod1\ncompiling mod2\nsrc/engine.c:184: error: undefined reference to art_init\n' | "$X" condense --tool Build --exit-code 2 --json)
+check "xksm condense --json stores full_mem_id and extracts error" 1 "$(printf '%s' "$cnd_out" | grep -c '"unique_errors":1.*src/engine.c:184')"
+bud_out=$("$X" budget --tau 0.80 --json "fix undefined reference to art_init in src/engine.c")
+check "xksm budget --json returns tier and token_budget" 1 "$(printf '%s' "$bud_out" | grep -c '"token_budget":')"
+rec_loop=$(printf '%s %s %s %s' \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" | "$X" recurrence --json)
+check "xksm recurrence caps unvalidated loop at REASSESS with safety_gate_blocked=true" 1 "$(printf '%s' "$rec_loop" | grep -c '"verdict":"REASSESS".*"safety_gate_blocked":true')"
+rec_ok=$(printf '%s %s %s %s' \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" \
+    "inspect src/engine.c line 184 linker order wrong building libxksm static archive" | "$X" recurrence --recovery --json)
+check "xksm recurrence --recovery allows INTERVENE" 1 "$(printf '%s' "$rec_ok" | grep -c '"verdict":"INTERVENE".*"safety_gate_blocked":false')"
+st_rec=$(printf 'why quartz harbor protocol' | "$X" stream --harness claude-code --session ptok-stream --recurrence)
+check "xksm stream --recurrence emits recurrence_summary line" 1 "$(printf '%s\n' "$st_rec" | grep -c '"type":"recurrence_summary"')"
+lc_out=$("$X" ledger-check)
+check "xksm ledger-check exits 0 cleanly" 0 $?
+
 echo "cli_harness: $((checks - fails))/$checks checks passed"
 [ "$fails" -eq 0 ]

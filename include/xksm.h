@@ -936,6 +936,28 @@ typedef struct xksm_telemetry {
     uint64_t pteca_kv_ledger_reused;
     uint64_t pteca_kv_ledger_new;
     uint64_t pteca_kv_ledger_bytes;
+    /* Closed-loop optimization & PTECA output-stream recurrence telemetry */
+    uint64_t opt_compress_calls;
+    uint64_t opt_compress_orig_tokens;
+    uint64_t opt_compress_kept_tokens;
+    uint64_t opt_compress_protected_tokens;
+    uint64_t opt_obs_calls;
+    uint64_t opt_obs_orig_bytes;
+    uint64_t opt_obs_condensed_bytes;
+    uint64_t opt_prefetch_staged;
+    uint64_t opt_prefetch_promoted;
+    uint64_t opt_prefetch_discarded;
+    uint64_t opt_budget_low;
+    uint64_t opt_budget_med;
+    uint64_t opt_budget_high;
+    uint64_t opt_budget_reuse_hits;
+    uint64_t opt_rec_continue;
+    uint64_t opt_rec_warn;
+    uint64_t opt_rec_reassess;
+    uint64_t opt_rec_intervene;
+    uint64_t opt_rec_longest_repeat;
+    uint64_t opt_rec_tool_loops;
+    uint64_t opt_rec_disproven_hits;
 } xksm_telemetry;
 
 typedef struct xksm_hook_event {
@@ -1043,6 +1065,149 @@ typedef struct xksm_sched_stats {
 xksm_status xksm_sched_get_stats(const xksm *db, xksm_sched_stats *out);
 void xksm_sched_reset(xksm *db);
 xksm_status xksm_sched_calibrate(xksm *db, xksm_sched_stats *out);
+
+/* ---- Closed-Loop Input/Output Token Optimization & PTECA Recurrence Engine --------------
+ * Turns XKSM's historical traces, tool outputs, F16 embeddings, Infini-gram probabilities,
+ * and optional BF16 d1 model into real-time input/output optimization signals:
+ *   1. Statistical query-conditioned prompt compression (LLMLingua-2 style retention mask):
+ *      U(t_i) = alpha*R_i + beta*N_i + gamma*I_i + delta*C_i - lambda*D_i,
+ *      with I_i = -log2 P_infini(t_i | t_<i) and hard protection for constraints/negation.
+ *   2. Tool-output observation masking (JetBrains/ACON): retains lossless raw output in
+ *      Artichoke (mem_XXXXXX) while emitting compact structured error/status digest.
+ *   3. Predictive demand-paged prefetch cache: speculative local RAM staging with selective
+ *      transmission gate (promote vs discard at supported request boundaries).
+ *   4. Adaptive reasoning-budget classification + historical reasoning reuse:
+ *      B*(q) = min_b { b : P_hat(success | q, b) >= tau } over {512, 2048, 8192}.
+ *   5. PTECA observable output-stream recurrence & loop detection (5 corroborating signals,
+ *      safety-gated: INTERVENE requires task-completion evidence or validated recovery path). */
+
+typedef struct xksm_compress_opts {
+    double target_ratio;     /* target kept fraction in (0.10..1.0], 0 = default 0.45 (~2.2x) */
+    double alpha_rel;        /* R_i weight (0 = default 0.30) */
+    double beta_nov;         /* N_i weight (0 = default 0.20) */
+    double gamma_info;       /* I_i = -log2 P_infini weight (0 = default 0.25) */
+    double delta_const;      /* C_i constraint protection weight (0 = default 0.35) */
+    double lambda_dup;       /* D_i contextual redundancy penalty (0 = default 0.35) */
+    const char *active_ctx;  /* optional already-present context text for exact/semantic dedup */
+    size_t active_ctx_len;
+} xksm_compress_opts;
+
+typedef struct xksm_compress_result {
+    char *text;              /* heap-allocated compressed outbound context; free via xksm_compress_free */
+    size_t text_len;
+    size_t orig_tokens;
+    size_t kept_tokens;
+    size_t protected_tokens;
+    size_t redundant_dropped;
+    double compression_ratio;/* orig_tokens / max(kept_tokens, 1) */
+    double mean_surprisal;   /* mean -log2 P_infini(t_i | t_<i) in bits */
+} xksm_compress_result;
+
+xksm_status xksm_compress_context(xksm *db, const char *query, const char *candidate,
+                                  size_t candidate_len, const xksm_compress_opts *opts,
+                                  xksm_compress_result *out);
+void xksm_compress_free(xksm_compress_result *r);
+
+typedef struct xksm_condense_opts {
+    const char *tool_name;   /* e.g. "bash", "cargo", "cmake", "compiler" */
+    const char *ns;          /* namespace for lossless Artichoke storage (NULL = "observations") */
+    int exit_code;           /* command exit code (-1 if unknown) */
+    int store_full;          /* 1 = store full raw output in Artichoke and embed mem_XXXXXX handle */
+    size_t max_chars;        /* compact digest cap (0 = default 600 chars) */
+} xksm_condense_opts;
+
+typedef struct xksm_condense_result {
+    char *digest;            /* compact structured observation; free via xksm_condense_free */
+    size_t digest_len;
+    xksm_id full_mem_id;     /* permanent Artichoke memory ID holding lossless original (0 if not stored) */
+    size_t orig_bytes;
+    size_t orig_tokens;
+    size_t condensed_tokens;
+    uint32_t unique_errors;
+    uint32_t unique_warnings;
+    double reduction_pct;    /* 0..100 % token reduction */
+} xksm_condense_result;
+
+xksm_status xksm_condense_observation(xksm *db, const char *raw_output, size_t raw_len,
+                                      const xksm_condense_opts *opts, xksm_condense_result *out);
+void xksm_condense_free(xksm_condense_result *r);
+
+typedef enum xksm_budget_tier {
+    XKSM_BUDGET_LOW = 0,     /* 512 tokens: known procedure / verified prior solution */
+    XKSM_BUDGET_MEDIUM = 1,  /* 2048 tokens: partial evidence */
+    XKSM_BUDGET_HIGH = 2     /* 8192 tokens: novel problem / escalated retry */
+} xksm_budget_tier;
+
+typedef struct xksm_budget_opts {
+    double tau;              /* calibrated success probability threshold (0 = default 0.80) */
+    uint32_t prior_retries;  /* >0 triggers escalation if prior lower budget failed */
+    const char *ns;          /* optional namespace scope for historical solution lookup */
+    const char *d1_model;    /* optional BF16 d1 GGUF path; NULL = model-free statistical estimator */
+    int d1_threads;          /* threads for optional d1 forward (0 = auto) */
+} xksm_budget_opts;
+
+typedef struct xksm_budget_result {
+    xksm_budget_tier tier;
+    uint32_t token_budget;   /* 512, 2048, or 8192 */
+    double p_success[3];     /* calibrated P_hat(success | q, b) for LOW, MEDIUM, HIGH */
+    double complexity_score; /* 0..1 estimated task complexity */
+    double mean_surprisal;   /* mean Infini-gram bits on query */
+    xksm_id reuse_mem_id;    /* >0 when a verified prior solution can be reused directly */
+    double reuse_cos;        /* cosine similarity to prior solution */
+    int used_d1;             /* 1 if BF16 d1_decide_choice contributed to posterior */
+    int escalated;           /* 1 if escalated due to prior_retries > 0 */
+    char reason[160];
+} xksm_budget_result;
+
+xksm_status xksm_estimate_budget(xksm *db, const char *query, const xksm_budget_opts *opts,
+                                 xksm_budget_result *out);
+xksm_status xksm_opt_record_outcome(xksm *db, xksm_budget_tier tier, int success,
+                                    uint32_t tokens_used, xksm_id solution_mem_id);
+
+/* PTECA Observable Output-Stream Recurrence & Loop Detector + Predictive Prefetch */
+typedef enum xksm_recurrence_verdict {
+    XKSM_REC_CONTINUE = 0,   /* novel useful information */
+    XKSM_REC_WARN = 1,       /* early recurrence signal (advisory only) */
+    XKSM_REC_REASSESS = 2,   /* sustained redundancy (recommend steer; no unvalidated stop) */
+    XKSM_REC_INTERVENE = 3   /* safety-gated control action (ONLY with completion or recovery proof) */
+} xksm_recurrence_verdict;
+
+typedef struct xksm_recurrence_report {
+    xksm_recurrence_verdict verdict;
+    uint32_t signals_fired;         /* count of corroborating signals active (0..5) */
+    uint32_t longest_repeat_len;    /* Signal 1: longest repeated contiguous token span in stream */
+    float span_sem_sim;             /* Signal 2: max cosine similarity across consecutive output spans */
+    uint32_t repeated_tool_calls;   /* Signal 3: repeated identical tool call with unchanged env state */
+    uint32_t disproven_hits;        /* Signal 4: re-proposed previously failed/disproven hypothesis */
+    uint32_t stagnant_spans;        /* Signal 5: consecutive spans with no new task-state transition */
+    int safety_gate_blocked;        /* 1 if sustained loop capped at REASSESS lacking completion/recovery */
+    char action[96];                /* recommended control: continue / advisory / steer / finish / restart */
+    char visibility_note[128];      /* explicit boundary: observable API stream only */
+} xksm_recurrence_report;
+
+typedef struct xksm_prefetch_item {
+    xksm_id mem_id;
+    float score;
+    uint32_t hits;
+    int promoted;                   /* 1 = transmitted at boundary, 0 = discarded locally */
+} xksm_prefetch_item;
+
+/* Predictive local RAM prefetch + selective boundary transmission on an open xksm_stream */
+size_t xksm_stream_prefetch_stage(xksm_stream *s);
+size_t xksm_stream_prefetch_commit(xksm_stream *s, float min_score, const xksm_id *already_sent,
+                                   size_t n_sent, xksm_prefetch_item *out, size_t cap);
+
+/* Record tool calls (env_state_hash = hash of exit code + cwd/files digest) & failed hypotheses */
+void xksm_stream_record_tool_call(xksm_stream *s, const char *tool_name, const char *args,
+                                  uint64_t env_state_hash);
+void xksm_stream_record_failed_attempt(xksm_stream *s, const char *hypothesis_text, size_t len);
+void xksm_stream_check_recurrence(xksm_stream *s, int has_completion_evidence,
+                                  int has_validated_recovery, xksm_recurrence_report *out);
+
+/* One-shot analysis of an observable output stream buffer */
+xksm_status xksm_analyze_recurrence(xksm *db, const char *stream_text, size_t len,
+                                    const char *failed_attempt, int has_completion_evidence,
+                                    int has_validated_recovery, xksm_recurrence_report *out);
 
 #ifdef __cplusplus
 }

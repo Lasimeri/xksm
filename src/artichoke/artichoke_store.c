@@ -4596,6 +4596,104 @@ void art_telem_record_kv_ledger(art_db *db, uint64_t prefix_ok, uint64_t prefix_
         atomic_fetch_add_explicit(&shm->hdr.pteca_kv_ledger_bytes, bytes, memory_order_relaxed);
 }
 
+void art_telem_record_opt_compress(art_db *db, uint64_t orig_tokens, uint64_t kept_tokens,
+                                   uint64_t protected_tokens)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    atomic_fetch_add_explicit(&shm->hdr.opt_compress_calls, 1ull, memory_order_relaxed);
+    if (orig_tokens)
+        atomic_fetch_add_explicit(&shm->hdr.opt_compress_orig_tokens, orig_tokens,
+                                  memory_order_relaxed);
+    if (kept_tokens)
+        atomic_fetch_add_explicit(&shm->hdr.opt_compress_kept_tokens, kept_tokens,
+                                  memory_order_relaxed);
+    if (protected_tokens)
+        atomic_fetch_add_explicit(&shm->hdr.opt_compress_protected_tokens, protected_tokens,
+                                  memory_order_relaxed);
+}
+
+void art_telem_record_opt_obs(art_db *db, uint64_t orig_bytes, uint64_t condensed_bytes)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    atomic_fetch_add_explicit(&shm->hdr.opt_obs_calls, 1ull, memory_order_relaxed);
+    if (orig_bytes)
+        atomic_fetch_add_explicit(&shm->hdr.opt_obs_orig_bytes, orig_bytes, memory_order_relaxed);
+    if (condensed_bytes)
+        atomic_fetch_add_explicit(&shm->hdr.opt_obs_condensed_bytes, condensed_bytes,
+                                  memory_order_relaxed);
+}
+
+void art_telem_record_opt_prefetch(art_db *db, uint64_t staged, uint64_t promoted,
+                                   uint64_t discarded)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    if (staged)
+        atomic_fetch_add_explicit(&shm->hdr.opt_prefetch_staged, staged, memory_order_relaxed);
+    if (promoted)
+        atomic_fetch_add_explicit(&shm->hdr.opt_prefetch_promoted, promoted, memory_order_relaxed);
+    if (discarded)
+        atomic_fetch_add_explicit(&shm->hdr.opt_prefetch_discarded, discarded,
+                                  memory_order_relaxed);
+}
+
+void art_telem_record_opt_budget(art_db *db, uint32_t tier, uint64_t reuse_hit)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    if (tier == 0u)
+        atomic_fetch_add_explicit(&shm->hdr.opt_budget_low, 1ull, memory_order_relaxed);
+    else if (tier == 1u)
+        atomic_fetch_add_explicit(&shm->hdr.opt_budget_med, 1ull, memory_order_relaxed);
+    else
+        atomic_fetch_add_explicit(&shm->hdr.opt_budget_high, 1ull, memory_order_relaxed);
+    if (reuse_hit)
+        atomic_fetch_add_explicit(&shm->hdr.opt_budget_reuse_hits, reuse_hit, memory_order_relaxed);
+}
+
+void art_telem_record_opt_recurrence(art_db *db, uint32_t verdict, uint64_t longest_repeat,
+                                     uint64_t tool_loops, uint64_t disproven_hits)
+{
+    if (!db || db->read_only)
+        return;
+    art_telem_shm *shm = telem_shm(db);
+    if (!shm || shm->hdr.version < 3u)
+        return;
+    if (verdict == 0u)
+        atomic_fetch_add_explicit(&shm->hdr.opt_rec_continue, 1ull, memory_order_relaxed);
+    else if (verdict == 1u)
+        atomic_fetch_add_explicit(&shm->hdr.opt_rec_warn, 1ull, memory_order_relaxed);
+    else if (verdict == 2u)
+        atomic_fetch_add_explicit(&shm->hdr.opt_rec_reassess, 1ull, memory_order_relaxed);
+    else
+        atomic_fetch_add_explicit(&shm->hdr.opt_rec_intervene, 1ull, memory_order_relaxed);
+    uint64_t cur = atomic_load_explicit(&shm->hdr.opt_rec_longest_repeat, memory_order_relaxed);
+    while (longest_repeat > cur &&
+           !atomic_compare_exchange_weak_explicit(&shm->hdr.opt_rec_longest_repeat, &cur,
+                                                  longest_repeat, memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+    }
+    if (tool_loops)
+        atomic_fetch_add_explicit(&shm->hdr.opt_rec_tool_loops, tool_loops, memory_order_relaxed);
+    if (disproven_hits)
+        atomic_fetch_add_explicit(&shm->hdr.opt_rec_disproven_hits, disproven_hits,
+                                  memory_order_relaxed);
+}
+
 void art_telem_update_md_sync(art_db *db, uint64_t md_files, uint64_t md_bytes,
                               uint64_t md_synced, uint64_t md_dirty, int64_t sync_us)
 {
@@ -4923,6 +5021,48 @@ void art_telem_snapshot(art_db *db, uint64_t ram_limit_bytes, uint64_t ram_cache
                 atomic_load_explicit(&shm->hdr.pteca_kv_ledger_new, memory_order_relaxed);
             out->pteca_kv_ledger_bytes =
                 atomic_load_explicit(&shm->hdr.pteca_kv_ledger_bytes, memory_order_relaxed);
+            out->opt_compress_calls =
+                atomic_load_explicit(&shm->hdr.opt_compress_calls, memory_order_relaxed);
+            out->opt_compress_orig_tokens =
+                atomic_load_explicit(&shm->hdr.opt_compress_orig_tokens, memory_order_relaxed);
+            out->opt_compress_kept_tokens =
+                atomic_load_explicit(&shm->hdr.opt_compress_kept_tokens, memory_order_relaxed);
+            out->opt_compress_protected_tokens =
+                atomic_load_explicit(&shm->hdr.opt_compress_protected_tokens, memory_order_relaxed);
+            out->opt_obs_calls =
+                atomic_load_explicit(&shm->hdr.opt_obs_calls, memory_order_relaxed);
+            out->opt_obs_orig_bytes =
+                atomic_load_explicit(&shm->hdr.opt_obs_orig_bytes, memory_order_relaxed);
+            out->opt_obs_condensed_bytes =
+                atomic_load_explicit(&shm->hdr.opt_obs_condensed_bytes, memory_order_relaxed);
+            out->opt_prefetch_staged =
+                atomic_load_explicit(&shm->hdr.opt_prefetch_staged, memory_order_relaxed);
+            out->opt_prefetch_promoted =
+                atomic_load_explicit(&shm->hdr.opt_prefetch_promoted, memory_order_relaxed);
+            out->opt_prefetch_discarded =
+                atomic_load_explicit(&shm->hdr.opt_prefetch_discarded, memory_order_relaxed);
+            out->opt_budget_low =
+                atomic_load_explicit(&shm->hdr.opt_budget_low, memory_order_relaxed);
+            out->opt_budget_med =
+                atomic_load_explicit(&shm->hdr.opt_budget_med, memory_order_relaxed);
+            out->opt_budget_high =
+                atomic_load_explicit(&shm->hdr.opt_budget_high, memory_order_relaxed);
+            out->opt_budget_reuse_hits =
+                atomic_load_explicit(&shm->hdr.opt_budget_reuse_hits, memory_order_relaxed);
+            out->opt_rec_continue =
+                atomic_load_explicit(&shm->hdr.opt_rec_continue, memory_order_relaxed);
+            out->opt_rec_warn =
+                atomic_load_explicit(&shm->hdr.opt_rec_warn, memory_order_relaxed);
+            out->opt_rec_reassess =
+                atomic_load_explicit(&shm->hdr.opt_rec_reassess, memory_order_relaxed);
+            out->opt_rec_intervene =
+                atomic_load_explicit(&shm->hdr.opt_rec_intervene, memory_order_relaxed);
+            out->opt_rec_longest_repeat =
+                atomic_load_explicit(&shm->hdr.opt_rec_longest_repeat, memory_order_relaxed);
+            out->opt_rec_tool_loops =
+                atomic_load_explicit(&shm->hdr.opt_rec_tool_loops, memory_order_relaxed);
+            out->opt_rec_disproven_hits =
+                atomic_load_explicit(&shm->hdr.opt_rec_disproven_hits, memory_order_relaxed);
         }
     }
 }

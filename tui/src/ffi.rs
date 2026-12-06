@@ -342,11 +342,32 @@ pub struct xksm_telemetry {
     pub pteca_kv_ledger_reused: u64,
     pub pteca_kv_ledger_new: u64,
     pub pteca_kv_ledger_bytes: u64,
+    pub opt_compress_calls: u64,
+    pub opt_compress_orig_tokens: u64,
+    pub opt_compress_kept_tokens: u64,
+    pub opt_compress_protected_tokens: u64,
+    pub opt_obs_calls: u64,
+    pub opt_obs_orig_bytes: u64,
+    pub opt_obs_condensed_bytes: u64,
+    pub opt_prefetch_staged: u64,
+    pub opt_prefetch_promoted: u64,
+    pub opt_prefetch_discarded: u64,
+    pub opt_budget_low: u64,
+    pub opt_budget_med: u64,
+    pub opt_budget_high: u64,
+    pub opt_budget_reuse_hits: u64,
+    pub opt_rec_continue: u64,
+    pub opt_rec_warn: u64,
+    pub opt_rec_reassess: u64,
+    pub opt_rec_intervene: u64,
+    pub opt_rec_longest_repeat: u64,
+    pub opt_rec_tool_loops: u64,
+    pub opt_rec_disproven_hits: u64,
 }
 
 /* xksm_telemetry_get writes the whole C struct into this one: a size drift is memory corruption.
- * 1168 = sizeof(xksm_telemetry) on x86_64 (measured with tcc against include/xksm.h). */
-const _: () = assert!(std::mem::size_of::<xksm_telemetry>() == 1168);
+ * 1336 = sizeof(xksm_telemetry) on x86_64 (measured with tcc against include/xksm.h). */
+const _: () = assert!(std::mem::size_of::<xksm_telemetry>() == 1336);
 const _: () = assert!(std::mem::size_of::<xksm_hook_event>() == 2048);
 
 #[repr(C)]

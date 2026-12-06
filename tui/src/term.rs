@@ -270,6 +270,13 @@ impl Screen {
         }
     }
 
+    /// write a single cell directly at (x, y) (used by the embedded DTI cell-grid blitter)
+    pub fn put_cell(&mut self, x: u16, y: u16, ch: char, st: Style) {
+        if x < self.w && y < self.h {
+            self.back[y as usize * self.w as usize + x as usize] = Cell { ch, st };
+        }
+    }
+
     /// text at (x, y), at most `max` cells wide; returns the cells used
     pub fn text(&mut self, x: u16, y: u16, s: &str, max: u16, st: Style) -> u16 {
         if y >= self.h || max == 0 {

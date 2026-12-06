@@ -42,7 +42,13 @@ static int usage(FILE *out, int code)
           "       xksm setup [claude|agy|omp|cursor|all]  wire installed agent harness configs\n"
           "agent harnesses (Claude Code, AGY, omp, Cursor; docs/AGENTS_INTEGRATION.md):\n"
           "       xksm hook [--harness H]          Claude Code / AGY / Cursor hook (stdin: hook JSON)\n"
-          "       xksm stream [--harness H] [--session S]  stream stdin tokens -> JSONL per-token n-grams\n"
+          "       xksm stream [--harness H] [--session S] [--recurrence]  stream stdin tokens -> JSONL\n"
+          "closed-loop token optimization, PTECA recurrence & ledger audit:\n"
+          "       xksm compress [--query Q] [--ratio R] [--active-ctx C] [--json] [TEXT...]  U(t_i) compression\n"
+          "       xksm condense [--tool T] [--exit-code N] [--no-store] [--json] < raw_out   observation masking\n"
+          "       xksm budget [--tau F] [--retries N] [--d1-model PATH] [--json] <QUERY...>  B*(q) classifier\n"
+          "       xksm recurrence [--completion] [--recovery] [--failed S] [--json] < stream   5-signal loop check\n"
+          "       xksm ledger-check [FILE.jsonl|DIR]...  verify .ledger SHA-256 chain & prefix invariance\n"
           "       xksm turn --harness H --session S --role R [--cwd D] [--time-us T] < text\n"
           "       xksm context --harness H [--session S] [--cwd D] [--turn] [--k N] [--chars N]\n"
           "                    [--since T] [--before T] [--recency-days D] [--cross-harness off|project|all]\n"
@@ -758,6 +764,16 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "ngram-recall"))
         return xksm_cli_ngram_recall(argc - 2, argv + 2);
+    if (!strcmp(cmd, "compress"))
+        return xksm_cli_compress(argc - 2, argv + 2);
+    if (!strcmp(cmd, "condense"))
+        return xksm_cli_condense(argc - 2, argv + 2);
+    if (!strcmp(cmd, "budget"))
+        return xksm_cli_budget(argc - 2, argv + 2);
+    if (!strcmp(cmd, "recurrence"))
+        return xksm_cli_recurrence(argc - 2, argv + 2);
+    if (!strcmp(cmd, "ledger-check"))
+        return xksm_cli_ledger_check(argc - 2, argv + 2);
     if (!strcmp(cmd, "serve")) {
         uint16_t port = 8765u;
         const char *store = NULL;

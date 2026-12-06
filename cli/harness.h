@@ -35,5 +35,10 @@ int xksm_cli_sync(int argc, char **argv);
 int xksm_cli_export(int argc, char **argv);
 int xksm_cli_doctor(void);
 int xksm_cli_setup(int argc, char **argv);
+int xksm_cli_compress(int argc, char **argv);
+int xksm_cli_condense(int argc, char **argv);
+int xksm_cli_budget(int argc, char **argv);
+int xksm_cli_recurrence(int argc, char **argv);
+int xksm_cli_ledger_check(int argc, char **argv);
 
 #endif

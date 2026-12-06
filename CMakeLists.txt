@@ -88,6 +88,7 @@ add_library(xksm
   src/retrieval/hybrid.c
   src/retrieval/ngram_recall.c
   src/retrieval/stream.c
+  src/opt/optimizer.c
   src/semantic/linalg.c
   src/semantic/sparse.c
   src/semantic/rsvd.c
@@ -179,6 +180,11 @@ target_link_libraries(test_pteca PRIVATE xksm m)
 target_include_directories(test_pteca PRIVATE src/core src/artichoke)
 target_compile_options(test_pteca PRIVATE ${XKSM_WARN})
 add_test(NAME pteca COMMAND test_pteca $<TARGET_FILE:xksm_cli> ${CMAKE_CURRENT_BINARY_DIR}/test_pteca.work)
+
+add_executable(test_optimizer tests/test_optimizer.c)
+target_link_libraries(test_optimizer PRIVATE xksm m)
+target_compile_options(test_optimizer PRIVATE ${XKSM_WARN})
+add_test(NAME optimizer COMMAND test_optimizer ${CMAKE_CURRENT_BINARY_DIR}/test_optimizer.art)
 
 add_executable(bench_sha256 benchmarks/bench_sha256.c)
 target_include_directories(bench_sha256 PRIVATE src/core)

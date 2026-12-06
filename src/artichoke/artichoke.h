@@ -327,6 +327,14 @@ void art_telem_record_infini_tail(art_db *db, uint64_t docs, uint64_t tokens, ui
 void art_telem_add_infini_tail_hits(art_db *db, uint64_t hits);
 void art_telem_record_kv_ledger(art_db *db, uint64_t prefix_ok, uint64_t prefix_breaks,
                                 uint64_t reused, uint64_t fresh, uint64_t bytes);
+void art_telem_record_opt_compress(art_db *db, uint64_t orig_tokens, uint64_t kept_tokens,
+                                   uint64_t protected_tokens);
+void art_telem_record_opt_obs(art_db *db, uint64_t orig_bytes, uint64_t condensed_bytes);
+void art_telem_record_opt_prefetch(art_db *db, uint64_t staged, uint64_t promoted,
+                                   uint64_t discarded);
+void art_telem_record_opt_budget(art_db *db, uint32_t tier, uint64_t reuse_hit);
+void art_telem_record_opt_recurrence(art_db *db, uint32_t verdict, uint64_t longest_repeat,
+                                     uint64_t tool_loops, uint64_t disproven_hits);
 void art_telem_update_md_sync(art_db *db, uint64_t md_files, uint64_t md_bytes,
                               uint64_t md_synced, uint64_t md_dirty, int64_t sync_us);
 void art_telem_update_build(art_db *db, uint32_t state, uint32_t phase, uint32_t trigger,

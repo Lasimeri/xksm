@@ -103,9 +103,16 @@ tokenizer only for the state.
 
 ### C. Expanded Q4 cache
 - [x] C1 Default stays 256 MiB; `cache_mode = expanded` / `XKSM_CACHE_MODE=expanded` -> 4 GiB min,
-      dynamic up to 16 GiB (`include/xksm.h`, `src/core/config.c`); verified live via HTTP `/stats`
-      at `16,831,741,952 B` (`15.68 GiB`) on 62 GiB host.
-- [ ] C2 Measure hit rate and hook latency at 256 MiB vs 4 GiB vs 16 GiB on the live store.
+      dynamic up to 16 GiB (`include/xksm.h`, `src/core/config.c`); `bfbc426` lifted the 25% record
+      throttle and 65,536-record warm clamp for `>= 1 GiB` budgets (`cache_mb = 4096` live).
+- [x] C2 Measure hit rate and hook latency at 256 MiB vs 4 GiB vs 16 GiB on a non-destructive CoW
+      copy of the 178,010-memory live store (3 interleaved rounds, `benchmarks/out/cache_tier_baseline.txt`):
+      `256 MiB`: warm 2k hit `23.8%` (`16.43..17.32 ms`, `1,501` evictions), hook mean `107.36 ms`
+      (p50 `96.93 ms`, p95 `172.49 ms`);
+      `4 GiB`: warm 2k hit `98.7%` (`0.69..0.74 ms`, `0` evictions, `23.3x` faster), hook mean
+      `100.00 ms` (p50 `97.35 ms`, p95 `117.58 ms`);
+      `16 GiB (expanded)`: warm 2k hit `98.7%` (`0.69..0.82 ms`, `0` evictions), hook mean
+      `97.12 ms` (p50 `93.68 ms`, p95 `134.12 ms`).
 
 ### F. Background per-hook correction loop (user decision 1)
 - [x] F1 Hook enqueues unlabeled injected memory ids + context query to `<harness>:d1_correct_q`
@@ -114,12 +121,31 @@ tokenizer only for the state.
       first via `d1_decide_noul` and writes `d1:corr:<id>` read model-free on subsequent turns.
 - [ ] F3 Measure: hook latency unchanged (p50/p95), recall accuracy on repeated contexts improves.
 
+### O. Closed-Loop Input/Output Token Optimizer & PTECA Recurrence Engine
+- [x] O1 Statistical prompt compression (`xksm_compress_context` / `xksm compress`, `src/opt/optimizer.c`):
+      LLMLingua-2 style `U(t_i) = aR + bN + gI + dC - lD` with `I_i = -log2 P_infini(t_i | t_<i)` and
+      hard constraint protection (`C_i` for negations, numbers, file:line paths, identifiers).
+- [x] O2 Tool-output observation masking (`xksm_condense_observation` / `xksm condense`): lossless raw
+      storage in Artichoke (`mem_XXXXXX`) + compact deduplicated error/warning digest (`>= 90%` cut).
+- [x] O3 Demand-paged predictive memory retrieval (`xksm_stream_prefetch_stage` / `xksm_stream_prefetch_commit`
+      in `src/retrieval/stream.c`): local RAM speculative prefetch (`0` cloud tokens) + selective boundary gate.
+- [x] O4 Adaptive reasoning-budget classifier + verified prior-solution reuse (`xksm_estimate_budget` /
+      `xksm budget [--tau] [--retries] [--d1-model]`): `B*(q) = min_b { b : P_hat(ok|q,b) >= tau }` over
+      `{512, 2048, 8192}` with KV beta-prior calibration, retry escalation, and optional BF16 `d1` hook.
+- [x] O5 5-signal PTECA observable output-stream recurrence & loop detector (`xksm_stream_check_recurrence` /
+      `xksm recurrence` / `xksm stream --recurrence`): rolling 4-gram repeat span, stride-12 disjoint 24-tok
+      semantic span cosine, repeated tool calls with `0` env change, disproven hypothesis detection, stagnant
+      span Bloom tracker, strict safety gate (caps at `REASSESS` unless completion proof or validated recovery),
+      and explicit visibility boundary (observable API stream only).
+- [x] O6 Telemetry + TUI integration: 21 `_Atomic uint64_t` `opt_*` counters in `telemetry.bin` (`912..1072`)
+      + `xksm-tui` Tab 9 `Inspect` View 7 `Opt & Recurrence`; `test_optimizer` `74/74` PASS.
+
 ### H. Local HTTP API
 - [x] H1 `xksm serve --http 127.0.0.1:PORT` (`src/api/http_server.c`): `/health`, `/stats`,
       `/recall`, `/search`, `/remember`, `/supersede` (auto-hides old ID), `as_of`; loopback only,
       zero new dependencies, C17.
 
 ### V. Ship
-- [x] V1 Release (`32/32` PASS), ASan+UBSan (`7/7` PASS), TSan (`8/8` PASS), Clippy (`0` warnings),
-      TUI goldens (`53/53`), `xksm doctor` (`0 failed, 0 warnings`), installed via `tools/install.sh`,
-      committed and released as `v0.9.0`.
+- [x] V1 Release (`33/33` PASS incl. `optimizer` `74/74`), ASan+UBSan, TSan, Clippy (`0` warnings),
+      TUI goldens (`57/57` + `11/11` regressions), `xksm doctor` (`0 failed, 0 warnings`),
+      `v0.9.0` released + `bfbc426` 4 GiB / `--realtime` + closed-loop optimizer & `dti-v` TUI integration.

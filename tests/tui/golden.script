@@ -94,3 +94,7 @@ Snap:22-harness-filter
 # raw terminal bytes through the decoder: ESC [ B (Down), ESC [ 1 ; 5 A (Ctrl-Up = Up)
 Bytes:1b5b421b5b313b3541
 Snap:23-bytes
+9
+Snap:24-inspect-live
+O
+Snap:25-inspect-opt-recurrence

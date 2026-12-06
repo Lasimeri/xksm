@@ -1,5 +1,5 @@
 ┌ XKS-Memory  [all harnesses]  12 memories  live, last change ##:##:## +1  fixture.xksm ───────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1 Sess | 2 Recall | 3 Mems | 4 Eng+Hook | 5 Store | 6 Backup | 7 Agents | 8 Config                                                                                                                   │
+│ 1 Sess | 2 Recall | 3 Mems | 4 Engine | 5 Store | 6 Backup | 7 Agents | 8 Config | 9 Inspect                                                                                                         │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌ Store Health & Integrity ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │store fixture.xksm   session mirrors root                                                                                                                                                             │
@@ -8,21 +8,20 @@
 │RAM cache: 25 % of records, capacity 3, resident 3, 0.00 MiB, hits 16, misses 54                                                                                                                      │
 │everything stays local; store permissions mode 700: private to this user                                                                                                                              │
 │integrity ##:##:##: 12 memories, 12 sources, 12 session files: every SHA-256 + SHA3-512 matches in # s                                                                                                │
-│                                                                                                                                                                                                      │
-└──────────────────────────────────┌ XKS-Memory: keys (any key closes) ─────────────────────────────────────────────────────────────────────────────────────────────┐──────────────────────────────────┘
-┌ Maintenance & SQLite -> Artichoke│Views       Tab / Shift-Tab or 1-8: Sessions, Recall, Memories, Eng+Hook, Store, Backup, Agents, Config                         │──────────────────────────────────┐
-│Legacy SQLite store: none detected│                                                                                                                                │                                  │
-│                                  │Move        Up/Down or j/k, PgUp/PgDn, Home/End; Enter opens; Left or Esc goes back                                             │                                  │
-│  V   Verify Integrity        Reco│                                                                                                                                │                                  │
-│  W   Mirror Rebuild          Rewr│Global      n add note   r/R reload   a/A live updates (200 ms poll)   h harness filter   q quit   ? help                       │                                  │
-│  D   Run xksm doctor         Full│                                                                                                                                │                                  │
-│  M   Migration Wizard        Inte│1 Sessions  Enter turns/open   Left back   x forget session   e export markdown   h harness                                     │                                  │
-│  7   Harnesses Tab           Mana│                                                                                                                                │                                  │
-│                                  │2 Recall    / query   E explain gates   m recall|words   s scope   t time   c cross-harness   o order                           │                                  │
+│                                  ┌ XKS-Memory: keys (any key closes) ─────────────────────────────────────────────────────────────────────────────────────────────┐                                  │
+└──────────────────────────────────│Views       Tab / Shift-Tab or 1-9: Sessions, Recall, Memories, Engine, Store, Backup, Agents, Config, Inspect                  │──────────────────────────────────┘
+┌ Maintenance & SQLite -> Artichoke│                                                                                                                                │──────────────────────────────────┐
+│Legacy SQLite store: none detected│Move        Up/Down or j/k, PgUp/PgDn, Home/End; Enter opens; Left or Esc goes back                                             │                                  │
+│                                  │                                                                                                                                │                                  │
+│  V   Verify Integrity        Reco│Global      n add note   r/R reload   a/A live updates (200 ms poll)   h harness filter   q quit   ? help                       │                                  │
+│  W   Mirror Rebuild          Rewr│                                                                                                                                │                                  │
+│  D   Run xksm doctor         Full│1 Sessions  Enter turns/open   Left back   x forget session   e export markdown   h harness                                     │                                  │
+│  M   Migration Wizard        Inte│                                                                                                                                │                                  │
+│  7   Harnesses Tab           Mana│2 Recall    / query   E explain gates   m recall|words   s scope   t time   c cross-harness   o order                           │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  │3 Memories  Enter open namespace/memory (SHA-256 + SHA3-512)   y copy in detail   i import   d delete                           │                                  │
 │                                  │                                                                                                                                │                                  │
-│                                  │4 Eng+Hook  Up/Down hook   Enter inspect   h filter   B build   U fold-in   Q Q4   N RAM/Disk   L lex   M sync   R rebuild      │                                  │
+│                                  │4 Engine    Up/Down hook   Enter inspect   h filter   B build   U fold-in   Q Q4   N RAM/Disk   L lex   M sync   R rebuild      │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  │5 Store     V verify SHA-256+SHA3-512   W mirror rebuild   D xksm doctor   M SQLite->Artichoke wizard                           │                                  │
 │                                  │                                                                                                                                │                                  │
@@ -31,6 +30,8 @@
 │                                  │7 Harnesses Enter/w wire selected harness   a wire all   t test   u unwire   p toggle pause   d xksm doctor                     │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  │8 Config    Left/Right or -/+ adjust   Enter edit   a auto-threads   r reset defaults   s save+apply                            │                                  │
+│                                  │                                                                                                                                │                                  │
+│                                  │9 Inspect   Left/Right/v 7 DTI views (Live, Dossier, KV, Telem, Export, Flow, Opt/Rec)   O Opt/Rec   F Flow   f aug   h har   e │                                  │
 │                                  │                                                                                                                                │                                  │
 │                                  │Security    100% local Artichoke store; ML-KEM-1024 + ChaCha20-Poly1305 + SHA3-512; mode 0600/0700 private                      │                                  │
 │                                  │                                                                                                                                │                                  │
@@ -44,13 +45,12 @@
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
 │                                                                                                                                                                                                      │
-│                                                                                                                                                                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
 claude-code: 6 memories shown, newest first
 V verify SHA-256+SHA3-512  W mirror rebuild  D xksm doctor  M SQLite->Artichoke migrate  ? help
 --- styles
 0: 0+1=9,0 1+87=9,0,b 88+112=9,0
-1: 0+1=9,0 8+3=9,0 19+3=9,0 28+3=9,0 41+3=9,0 44+7=7,0,b 51+3=9,0 62+3=9,0 73+3=9,0 199+1=9,0
+1: 0+1=9,0 8+3=9,0 19+3=9,0 28+3=9,0 39+3=9,0 42+7=7,0,b 49+3=9,0 60+3=9,0 71+3=9,0 82+3=9,0 199+1=9,0
 2: 0+200=9,0
 3: 0+1=9,0 1+26=9,0,b 27+173=9,0
 4: 0+1=9,0 199+1=9,0
@@ -59,35 +59,35 @@ V verify SHA-256+SHA3-512  W mirror rebuild  D xksm doctor  M SQLite->Artichoke 
 7: 0+1=9,0 199+1=9,0
 8: 0+1=9,0 1+72=3,0 199+1=9,0
 9: 0+1=9,0 1+102=3,0 199+1=9,0
-10: 0+1=9,0 199+1=9,0
-11: 0+35=9,0 35+1=7,0 36+35=7,0,b 71+94=7,0 165+35=9,0
-12: 0+1=9,0 1+34=9,0,b 35+1=7,0 36+12=7,0,b 164+1=7,0 165+35=9,0
-13: 0+1=9,0 1+34=3,0 35+1=7,0 164+1=7,0 199+1=9,0
-14: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-15: 0+1=9,0 1+35=7,0 164+1=7,0 199+1=9,0
-16: 0+1=9,0 1+35=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-17: 0+1=9,0 1+35=7,0 164+1=7,0 199+1=9,0
-18: 0+1=9,0 1+35=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-19: 0+1=9,0 1+34=8,0 35+1=7,0 164+1=7,0 199+1=9,0
-20: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-21: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-22: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-23: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-24: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-25: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-26: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-27: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-28: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-29: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-30: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-31: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-32: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-33: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-34: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
-35: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+10: 0+1=9,0 35+1=7,0 36+35=7,0,b 71+94=7,0 199+1=9,0
+11: 0+35=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 165+35=9,0
+12: 0+1=9,0 1+34=9,0,b 35+1=7,0 164+1=7,0 165+35=9,0
+13: 0+1=9,0 1+34=3,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+14: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+15: 0+1=9,0 1+35=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+16: 0+1=9,0 1+35=7,0 164+1=7,0 199+1=9,0
+17: 0+1=9,0 1+35=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+18: 0+1=9,0 1+35=7,0 164+1=7,0 199+1=9,0
+19: 0+1=9,0 1+34=8,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+20: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+21: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+22: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+23: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+24: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+25: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+26: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+27: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+28: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+29: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+30: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+31: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+32: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+33: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
+34: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+35: 0+1=9,0 35+1=7,0 36+12=7,0,b 164+1=7,0 199+1=9,0
 36: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
-37: 0+1=9,0 35+130=7,0 199+1=9,0
-38: 0+1=9,0 199+1=9,0
+37: 0+1=9,0 35+1=7,0 164+1=7,0 199+1=9,0
+38: 0+1=9,0 35+130=7,0 199+1=9,0
 39: 0+1=9,0 199+1=9,0
 40: 0+1=9,0 199+1=9,0
 41: 0+1=9,0 199+1=9,0

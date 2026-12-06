@@ -275,10 +275,34 @@ typedef struct art_telem_hdr {
     _Atomic uint64_t pteca_kv_ledger_reused;
     _Atomic uint64_t pteca_kv_ledger_new;
     _Atomic uint64_t pteca_kv_ledger_bytes;
-    uint8_t pad[4096 - 384 - 128 - 128 - 104 - 96 - 72];
+    /* v4 closed-loop optimization & PTECA output-stream recurrence telemetry (offset 912, 168 B) */
+    _Atomic uint64_t opt_compress_calls;
+    _Atomic uint64_t opt_compress_orig_tokens;
+    _Atomic uint64_t opt_compress_kept_tokens;
+    _Atomic uint64_t opt_compress_protected_tokens;
+    _Atomic uint64_t opt_obs_calls;
+    _Atomic uint64_t opt_obs_orig_bytes;
+    _Atomic uint64_t opt_obs_condensed_bytes;
+    _Atomic uint64_t opt_prefetch_staged;
+    _Atomic uint64_t opt_prefetch_promoted;
+    _Atomic uint64_t opt_prefetch_discarded;
+    _Atomic uint64_t opt_budget_low;
+    _Atomic uint64_t opt_budget_med;
+    _Atomic uint64_t opt_budget_high;
+    _Atomic uint64_t opt_budget_reuse_hits;
+    _Atomic uint64_t opt_rec_continue;
+    _Atomic uint64_t opt_rec_warn;
+    _Atomic uint64_t opt_rec_reassess;
+    _Atomic uint64_t opt_rec_intervene;
+    _Atomic uint64_t opt_rec_longest_repeat;
+    _Atomic uint64_t opt_rec_tool_loops;
+    _Atomic uint64_t opt_rec_disproven_hits;
+    uint8_t pad[4096 - 384 - 128 - 128 - 104 - 96 - 72 - 168];
 } art_telem_hdr;
 
 _Static_assert(sizeof(art_telem_hdr) == 4096, "art_telem_hdr must be exactly 4096 bytes");
+_Static_assert(offsetof(art_telem_hdr, opt_compress_calls) == 912,
+               "art_telem_hdr opt_* counters must begin at byte offset 912");
 
 typedef struct art_telem_shm {
     art_telem_hdr hdr;

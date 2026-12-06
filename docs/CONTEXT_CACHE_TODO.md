@@ -20,13 +20,26 @@
 - [x] Reject per-handle cached records after a store generation change; test a
       deletion from a second handle. This conservative policy also invalidates on
       unrelated commits and does not make the cache cross-process.
-- [ ] Measure baseline cache hits, eviction, disk retrieval and hook latency with
-      repeatable interleaved workloads and preserve raw results.
+- [x] Measure baseline cache hits, eviction, disk retrieval and hook latency with
+      repeatable interleaved workloads and preserve raw results
+      (`benchmarks/out/cache_tier_baseline.txt`, 2026-12-05, 3 interleaved rounds on a
+      non-destructive CoW copy of the 178,010-memory live store:
+      `256 MiB`: 44,503 recs resident / 52.73 MiB / 1,501 evictions / warm 2k lookup
+      `16.43..17.32 ms` (p50 `5.70..6.03 us`, `23.8%` hit), hook mean `107.36 ms`
+      (p50 `96.93 ms`, p95 `172.49 ms`);
+      `4 GiB` (`cache_mb = 4096`, unlocked in `bfbc426`): 178,010/178,010 recs resident /
+      192.41 MiB / `0` evictions / warm 2k lookup `0.69..0.74 ms` (p50 `0.29..0.30 us`,
+      `98.7%` hit, `23.3x` faster than 256 MiB), hook mean `100.00 ms` (p50 `97.35 ms`,
+      p95 `117.58 ms`);
+      `16 GiB` (`expanded`): 178,010/178,010 recs resident / `0` evictions / warm 2k lookup
+      `0.69..0.82 ms` (`98.7%` hit), hook mean `97.12 ms` (p50 `93.68 ms`, p95 `134.12 ms`)).
 - [ ] Define bounded shared cache ownership, cross-process invalidation and recovery;
-      enforce 8 MiB hot and 256 MiB total explicitly accounted software budgets.
+      enforce 8 MiB hot and configurable total explicitly accounted software budgets
+      (per-handle cache with `4 GiB` / `16 GiB` capacity unlock and generation invalidation
+      is shipped; cross-process shared record cache ownership remains future work).
 - [x] Implement turn-relevance-aware admission, promotion and eviction without
       exposing stale, deleted, or cross-session-excluded memories (two-tier 8 MiB
-      L3-hot + 256 MiB RAM heuristic cache in `src/cache/cache.c`, 64-bit token
+      L3-hot + configurable RAM heuristic cache in `src/cache/cache.c`, 64-bit token
       Bloom signature + branchless popcount retention score, verified in `test_cache`).
 - [x] Retrieve hot entries and disk n-grams concurrently; merge and deduplicate
       results, enforce time and output budgets, and preserve retrieval correctness.
@@ -38,8 +51,12 @@
       single-response hooks return one merged append-only block at the request boundary.
 - [x] Default F16 n-gram data to disk mappings with `POSIX_MADV_RANDOM` and avoid a transient RAM
       copy at open.
-- [ ] Verify login index rebuild, recovery, and service status without destructive
-      live-store tests.
-- [ ] Add cache accounting, telemetry, cross-process and concurrency tests (per-handle `test_cache`
-      and `test_concurrency` pass under Release/ASan/TSan; cross-process shared-cache accounting
-      and warm/cold baseline spread remain open).
+- [x] Verify login index rebuild, recovery, and service status without destructive
+      live-store tests (`systemctl --user status xksm-login-build.service`: enabled,
+      `status=0/SUCCESS`, `434.5 MiB` peak, `18.355 s` CPU; non-destructive CoW copy
+      `xksm login-build --realtime`: `rc=0`, wall `0.024 s` when up to date; `bfbc426`
+      real-time dynamic DB expansion verified under Release/ASan/TSan).
+- [ ] Add cross-process shared-cache accounting and concurrency tests (per-handle `test_cache`,
+      `test_concurrency`, and warm/cold 3-round interleaved baselines in
+      `benchmarks/out/cache_tier_baseline.txt` pass under Release/ASan/TSan; cross-process
+      shared-cache accounting awaits the shared-cache design above).
